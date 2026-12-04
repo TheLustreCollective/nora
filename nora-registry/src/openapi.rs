@@ -824,15 +824,18 @@ pub async fn go_module_zip() {}
         ("path" = String, Path, description = "File path (e.g., 'myproject/config.yaml')")
     ),
     responses(
-        (status = 200, description = "File content", headers(
+        (status = 200, description = "File content; under a `[raw.proxies]` prefix, fetched from the upstream on the first request and stored, then checked with the upstream on each read (the stored copy with `x-nora-stale: true` while the upstream fails)", headers(
             ("ETag" = String, description = "Quoted SHA-256 of the file, when it has an integrity pin"),
             ("X-Nora-Meta-{key}" = String, description = "One header per annotation stored with the file")
         )),
         (status = 206, description = "Byte range of the file, with the same ETag and X-Nora-Meta-{key} headers"),
         (status = 304, description = "If-None-Match matches the ETag"),
         (status = 400, description = "Invalid input", body = ErrorResponse),
-        (status = 404, description = "File not found"),
-        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+        (status = 404, description = "File not found (here, or at the upstream of a `[raw.proxies]` prefix, which removes a stored copy)"),
+        (status = 413, description = "Upstream file larger than raw.max_file_size; not stored"),
+        (status = 429, description = "Rate limit exceeded, by NORA or by the upstream. Retry-After header indicates wait time"),
+        (status = 502, description = "The upstream of a `[raw.proxies]` prefix failed"),
+        (status = 503, description = "The circuit breaker of the upstream is open")
     )
 )]
 pub async fn raw_file_get() {}
@@ -871,7 +874,7 @@ pub async fn raw_file_head() {}
         (status = 200, description = "File written (created, overwritten with If-Match, re-PUT of identical bytes and annotations, or copied)"),
         (status = 400, description = "Invalid path (non-ASCII characters), invalid annotation, or invalid copy request"),
         (status = 404, description = "Copy source not found"),
-        (status = 409, description = "File already exists with different content or annotations (immutable)"),
+        (status = 409, description = "File already exists with different content or annotations (immutable), or the path is under a `[raw.proxies]` prefix"),
         (status = 412, description = "Precondition failed (ETag mismatch or resource state)"),
         (status = 413, description = "File too large"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time"),
