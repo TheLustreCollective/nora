@@ -2332,9 +2332,9 @@ mod package_proxy_tests {
     use crate::config::Config;
     use crate::digest_quarantine::QuarantineMode;
     use crate::test_helpers::{
-        body_bytes, chunked_upstream, create_test_context_with_config,
-        create_test_context_with_storage_and_config, op_counting_storage, outage_storage, send,
-        OpCounts, TestContext,
+        body_bytes, breaking_upstream, chunked_upstream, counting_upstream,
+        create_test_context_with_config, create_test_context_with_storage_and_config,
+        op_counting_storage, outage_storage, send, OpCounts, TestContext,
     };
     use axum::http::{header, Method, StatusCode};
     use std::sync::Arc;
@@ -2556,6 +2556,141 @@ mod package_proxy_tests {
             Ok(bytes) => assert!(bytes.len() < BODY.len(), "{} bytes arrived", bytes.len()),
         }
         up.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_new_package_the_store_refuses_is_held_by_the_quarantine() {
+        let up = upstream(1).await;
+        let (storage, outage) = outage_storage();
+        outage.fail_writes_of(KEY);
+        let ctx = create_test_context_with_storage_and_config(
+            storage,
+            proxying(up.uri(), |cfg| {
+                cfg.curation.rpm.quarantine = Some(QuarantineMode::Enforce)
+            }),
+        );
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(ctx.state.storage.stat(KEY).await.is_none());
+        up.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_pinned_package_whose_bytes_fail_its_pin_under_quarantine_never_arrives_whole() {
+        let up = upstream(1).await;
+        let ctx = create_test_context_with_config(proxying(up.uri(), |cfg| {
+            cfg.curation.rpm.quarantine = Some(QuarantineMode::Observe)
+        }));
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(&body_bytes(resp).await[..], BODY);
+        assert_eq!(ctx.state.storage.pin(KEY).await, Some(sha256(BODY)));
+
+        let on_disk = std::path::Path::new(&ctx.state.config.storage.path).join(KEY);
+        let mut tampered = std::fs::read(&on_disk).unwrap();
+        tampered[0] ^= 0xFF;
+        std::fs::write(&on_disk, &tampered).unwrap();
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        match axum::body::to_bytes(resp.into_body(), usize::MAX).await {
+            Err(_) => {}
+            Ok(bytes) => assert!(bytes.len() < BODY.len(), "{} bytes arrived", bytes.len()),
+        }
+        up.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_package_whose_upstream_breaks_off_is_not_found_and_leaves_no_temp_file() {
+        let up = breaking_upstream(BODY).await;
+        let ctx = create_test_context_with_config(proxying(up, |_| {}));
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(ctx.state.storage.stat(KEY).await.is_none());
+        assert_eq!(temp_files(&ctx), 0);
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], BODY);
+        assert_eq!(ctx.state.storage.pin(KEY).await, Some(sha256(BODY)));
+    }
+
+    #[tokio::test]
+    async fn a_package_that_declares_a_length_above_the_limit_is_refused_before_its_body_is_read() {
+        const LIMIT: u64 = 32 * 1024 * 1024;
+        let (up, counted) = counting_upstream(LIMIT + 1).await;
+        let ctx =
+            create_test_context_with_config(proxying(up, |cfg| cfg.rpm.max_file_size = LIMIT));
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(60), counted)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sent <= LIMIT, "the upstream sent {sent} bytes");
+    }
+
+    fn block_temp_files(ctx: &TestContext) -> std::path::PathBuf {
+        let dir = crate::registry::stream_temp_dir(&ctx.state.config.storage.path);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, b"").unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_package_with_no_temp_file_is_streamed_from_the_upstream_and_not_stored() {
+        let up = upstream(1).await;
+        let ctx = create_test_context_with_config(proxying(up.uri(), |_| {}));
+        let blocked = block_temp_files(&ctx);
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &BODY.len().to_string()
+        );
+        assert_eq!(&body_bytes(resp).await[..], BODY);
+        assert!(ctx.state.storage.stat(KEY).await.is_none());
+        assert!(blocked.is_file());
+        up.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_package_with_no_temp_file_under_quarantine_is_refused_and_not_stored() {
+        let up = upstream(1).await;
+        let ctx = create_test_context_with_config(proxying(up.uri(), |cfg| {
+            cfg.curation.rpm.quarantine = Some(QuarantineMode::Enforce)
+        }));
+        block_temp_files(&ctx);
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(ctx.state.storage.stat(KEY).await.is_none());
+        up.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_chunked_package_with_no_temp_file_breaks_off_at_the_limit() {
+        use http_body_util::BodyExt;
+        let up = chunked_upstream(b"0123456789").await;
+        let ctx = create_test_context_with_config(proxying(up, |cfg| cfg.rpm.max_file_size = 4));
+        block_temp_files(&ctx);
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        let mut body = resp.into_body();
+        let mut sent = 0;
+        let broke = loop {
+            match body.frame().await {
+                Some(Ok(frame)) => sent += frame.data_ref().map_or(0, |data| data.len()),
+                Some(Err(_)) => break true,
+                None => break false,
+            }
+        };
+        assert!(broke, "{sent} bytes arrived with a clean end");
+        assert!(sent <= 4, "{sent} bytes arrived");
+        assert!(ctx.state.storage.stat(KEY).await.is_none());
     }
 }
 
