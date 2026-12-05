@@ -177,74 +177,118 @@ Which formats NORA proxies and hosts, the upstream each proxies by default, and 
 
 Pull-through: `[raw.proxies]` maps a path prefix to an upstream URL, in the form of
 `[rpm.proxies]` (a URL, or a table with `url` and `auth`; `NORA_RAW_PROXIES=name=url|user:pass,…`).
+A table can also set `revalidate = true`. It is a config-file key only: a prefix from
+`NORA_RAW_PROXIES` has `revalidate = false`, and `revalidate` under `[rpm.proxies]` or
+`[deb.proxies]` stops the start.
 
 ```toml
 [raw.proxies]
 hashicorp = "https://releases.hashicorp.com"
 github = "https://github.com"
+nightly = { url = "https://builds.example.com", revalidate = true }
 ```
 
 `GET /raw/hashicorp/terraform/1.16.1/terraform_1.16.1_linux_amd64.zip` is fetched on a miss from
 `https://releases.hashicorp.com/terraform/1.16.1/terraform_1.16.1_linux_amd64.zip`. The first
 request gets the file as it comes from the upstream, while NORA writes it and then stores it with
-its sha-256 pin; that response has no `ETag`, because the hash is known only at the end. Each
-later request asks the upstream whether the file changed, with the upstream's `ETag`
-(`If-None-Match`) or, without one, its `Last-Modified` (`If-Modified-Since`). On `304` it gets the
-stored file (ETag, `If-None-Match`, `Range`, streamed pin check); on `200` the new file is streamed
-as on a first request and replaces the stored copy and its pin. A path below the base URL's own
-path keeps that path; no query string is sent.
+its sha-256 pin; that response has no `ETag`, because the hash is known only at the end. A path
+below the base URL's own path keeps that path; no query string is sent.
+
+Without `revalidate` (the default), a stored file is immutable: each later `GET` and `HEAD` gets
+the stored file (ETag, `If-None-Match`, `Range`, streamed pin check) and the upstream is not asked.
+The path keeps the sha-256 of its first download in an internal record. When the stored copy is
+deleted, the next request for the path downloads the file whole before it sends a byte: a file
+whose sha-256 differs from the record (the upstream replaced it) is answered 502 with both hashes
+and the clear step, logged as an error, and not stored. `DELETE` leaves the record.
+`POST /api/v1/admin/raw/unpin?path=<prefix>/<path>` (admin token) removes the record only: 204,
+404 when there is none, the path is not under a prefix or `raw.enabled = false`, 400 for an
+invalid path. Backup and migrate carry the records.
+
+With `revalidate = true`, each later request asks the upstream whether the file changed, with the
+upstream's `ETag` (`If-None-Match`) or, without one, its `Last-Modified` (`If-Modified-Since`). On
+`304` it gets the stored file; on `200` the new file is streamed as on a first request and
+replaces the stored copy and its pin. Such a prefix keeps no sha-256 record: its files change by
+declaration.
+
+Measured with curl 7.88.1 and GNU Wget 1.21.3 against a fixture upstream on local storage (an
+HTTP server that logs each request with its `Range` and conditional headers, and redirects a
+release path to a second host name), `raw.max_file_size` 1 MiB, a prefix without `revalidate`,
+before the first request streamed. With both clients:
+
+- First `GET`: one upstream `GET`, no `Range` or conditional header; the client gets 200 and the
+  upstream bytes. Second `GET`: 200 from storage, no upstream request.
+- `HEAD` of a stored file: 200 with `Content-Length` and the sha-256 `ETag`, no upstream request.
+- Resumed download (`curl -C -`, `wget -c`, 20000 bytes on disk) of a stored file: 206, the
+  completed file is identical to the upstream file, no upstream request. Of a file not stored yet:
+  one upstream `GET` without `Range` for the whole file, then 206 to the client.
+- A 2 MiB file: one upstream `GET`, 413 to the client, nothing stored.
+- A file the upstream answers 404: one upstream `GET`, 404 to the client, nothing stored.
+- A release path that redirects: one `GET` to the first host, one to the second host name; the
+  client gets 200 and the file, no `Location`.
+
+With curl 7.88.1 and `github = "https://github.com"`, a GitHub release asset
+(`/raw/github/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-unknown-linux-musl.tar.gz.sha256`,
+which GitHub redirects to its asset host): 200 with the 114-byte file and its sha-256 `ETag`; the
+second `GET` is the same file from storage.
 
 - A prefix is the first path segment after `/raw/`: not empty, ASCII, without `/`, not starting
   with `.`, and not `-`. Any other key stops the start.
-- A stored file is checked once on each read, with no retry. An upstream `404` or `410` removes
-  a downloaded copy and answers 404; a file uploaded before the prefix became a proxy answers 404
-  and is kept, for `GET` and `HEAD`. Each other failure (unreachable, timeout, 5xx, 401, 403, any
-  other 4xx, 429, an open circuit breaker) serves the stored copy with `x-nora-stale: true`. A
-  changed file that declares a length above `raw.max_file_size` is 413, and the stored copy stays.
-  An upstream that sends neither `ETag` nor `Last-Modified` gets a plain `GET`, so the file is
-  downloaded again on each read.
-- The upstream validators are kept under `.nora-validators/`, outside `raw/`; a backup carries
-  them.
+- With `revalidate = true`, a stored file is checked once on each read, with no retry. An upstream
+  `404` or `410` removes a downloaded copy and answers 404; a file uploaded before the prefix
+  became a proxy answers 404 and is kept, for `GET` and `HEAD`. Each other failure (unreachable,
+  timeout, 5xx, 401, 403, any other 4xx, 429, an open circuit breaker) serves the stored copy with
+  `x-nora-stale: true`. A changed file that declares a length above `raw.max_file_size` is 413,
+  and the stored copy stays. An upstream that sends neither `ETag` nor `Last-Modified` gets a plain
+  `GET`, so the file is downloaded again on each read.
+- The upstream validators of a `revalidate = true` prefix are kept under `.nora-validators/`,
+  outside `raw/`; backup and migrate carry them.
 - Redirects are followed (GitHub release assets redirect to another host); the client gets the
   file, never the `Location`.
 - A `Range` request for a file not stored waits for the whole download, then gets its range of the
-  stored file. For a stored file that changed, a download that breaks off gives the range of the
-  stored copy with `x-nora-stale: true`.
-- A client that goes away does not stop the download: the file is stored, and the next request
-  gets the stored file.
+  stored file. With `revalidate = true`, for a stored file that changed, a download that breaks
+  off gives the range of the stored copy with `x-nora-stale: true`.
+- A client that goes away does not stop a streamed download: the file is stored, and the next
+  request gets the stored file.
 - `raw.max_file_size` applies: an upstream file that declares a larger length is answered 413. A
-  body with no declared length is stopped when it passes the limit, and its response fails. In
-  both cases nothing is stored.
+  body with no declared length is stopped when it passes the limit: a streamed response fails, a
+  whole download is answered 413. In both cases nothing is stored.
 - `raw.proxy_timeout` (seconds, default 120, `NORA_RAW_PROXY_TIMEOUT`) bounds the whole download,
   body included, so a large file needs a larger value. A download that fails mid-body fails its
   response, stores nothing, and the next request downloads again.
 - `raw.revalidate_timeout` (seconds, default 5, `NORA_RAW_REVALIDATE_TIMEOUT`, never longer than
-  `raw.proxy_timeout`) bounds the time a check of a stored file (`GET` or `HEAD`) waits for the
-  upstream headers; when they have not come by then, the check failed and the stored copy is served.
-  The body of a changed file keeps `raw.proxy_timeout`. `0` is refused at startup.
-- For a file not stored, an upstream 4xx is 404; an upstream failure is 502, 503 while the prefix's circuit breaker is
-  open (each prefix has its own), 429 with `Retry-After` when the upstream rate-limits.
-- `PUT` under a prefix answers 409. `DELETE` removes the stored copy and its validators, so the
-  next `GET` fetches the file again; `DELETE` of a file not stored is 404.
+  `raw.proxy_timeout`) bounds the time a check of a stored file of a `revalidate = true` prefix
+  (`GET` or `HEAD`) waits for the upstream headers; when they have not come by then, the check
+  failed and the stored copy is served. The body of a changed file keeps `raw.proxy_timeout`. `0`
+  is refused at startup.
+- For a file not stored, an upstream 4xx is 404; an upstream failure is 502, 503 while the prefix's
+  circuit breaker is open (each prefix has its own), 429 with `Retry-After` when the upstream
+  rate-limits.
+- `PUT` under a prefix answers 409. `DELETE` removes the stored copy (and its validators, with
+  `revalidate = true`), so the next `GET` fetches the file again; `DELETE` of a file not stored is
+  404.
 - `HEAD` of a file not stored sends `HEAD` to the upstream and answers with its `Content-Length`,
   with no `ETag`; nothing is stored and no download starts. A declared length above
-  `raw.max_file_size` is 413. `HEAD` of a stored file sends `HEAD` to the upstream on the same
-  validators: `304` answers from the stored file, a failure from the stored file with
-  `x-nora-stale: true`; `200` answers with the upstream's `Content-Length` and no `ETag`, and
-  stores nothing; `404` or `410` removes the stored copy and answers 404.
+  `raw.max_file_size` is 413. `HEAD` of a stored file answers from storage without `revalidate`.
+  With `revalidate = true` it sends `HEAD` to the upstream on the same validators: `304` answers
+  from the stored file, a failure from the stored file with `x-nora-stale: true`; `200` answers
+  with the upstream's `Content-Length` and no `ETag`, and stores nothing; `404` or `410` removes
+  the stored copy and answers 404.
 - The curation blocklist applies before the upstream is asked. A path in an internal namespace is
   served from storage only and never asked of the upstream.
+- Retention does not touch a key under a prefix: a `raw` rule removes hosted versions only, in
+  `retention-plan`, `retention-apply` and the scheduled run.
 - No digest quarantine: `curation.quarantine` does not hold raw files.
 - A global `curation.min_release_age` is refused at startup while `[raw.proxies]` is set, even with
   a quarantine: an upstream file has no publish date NORA reads.
 - Parallel requests for one file share one upstream request (the check of a stored file, or the
-  download) while `server.proxy_coalesce` is on (the default): a request that comes during the
-  download gets the same bytes as they come, and the requests that wait on a check get its
-  answer. A request whose download was refused before its body (an upstream error, a declared length
-  above the limit) answers with its own refusal, and the requests that waited on it open one new
-  download. A request that joined a download that failed opens a new one. With
-  `server.proxy_coalesce = false` each request asks the upstream on its own, downloads and streams
-  its own copy, and the last copy stored is kept.
+  download) while `server.proxy_coalesce` is on (the default): a request that comes during a
+  streamed download gets the same bytes as they come, and the requests that wait on a check or a
+  whole download get its answer. When the download is refused (413, 502, a differing sha-256, …),
+  each request that waited gets the same status and text and asks no upstream itself; one that
+  waited past its budget downloads on its own. A request that joined a streamed download that
+  failed opens a new one. With `server.proxy_coalesce = false` each request asks the upstream on
+  its own and downloads its own copy, and the last copy stored is kept; without `revalidate`, only
+  a copy with the recorded sha-256 is stored.
 
 ## RubyGems
 

@@ -1698,6 +1698,17 @@ impl Config {
 
         // 9d. raw proxies: each key is the one path segment a request is routed by
         errors.extend(self.raw.proxies_problems());
+        for (registry, proxies) in [("rpm", &self.rpm.proxies), ("deb", &self.deb.proxies)] {
+            for name in proxies
+                .iter()
+                .filter(|(_, entry)| entry.revalidate())
+                .map(|(name, _)| name)
+            {
+                errors.push(format!(
+                    "{registry}.proxies.{name}.revalidate is a raw.proxies key only; remove it (#1065)"
+                ));
+            }
+        }
 
         // 10. [registries].enable validation
         if let Some(ref section) = self.registries {
@@ -2676,6 +2687,8 @@ proxies = [
         assert!(config.raw.proxies["hashicorp"].auth().is_none());
         assert_eq!(config.raw.proxies["github"].url(), "https://github.com");
         assert_eq!(config.raw.proxies["github"].auth(), Some("user:pass"));
+        assert!(!config.raw.proxies["hashicorp"].revalidate());
+        assert!(!config.raw.proxies["github"].revalidate());
         assert_eq!(config.raw.proxy_timeout, 600);
         assert_eq!(Config::default().raw.proxy_timeout, 120);
     }
@@ -2727,6 +2740,35 @@ proxies = [
             !errors.iter().any(|e| e.starts_with("raw.proxies key")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn revalidate_is_a_raw_proxy_key_and_refused_for_rpm_and_deb() {
+        let _lock = env_lock();
+        let (config, keys) = parse_config(
+            r#"
+            [raw.proxies]
+            nightly = { url = "https://n.example", revalidate = true }
+            hashicorp = "https://releases.hashicorp.com"
+            [rpm.proxies]
+            fedora = { url = "https://r.example", revalidate = true }
+            epel = { url = "https://e.example", revalidate = false }
+            [deb.proxies]
+            debian = { url = "https://d.example", revalidate = true }
+            "#,
+        )
+        .unwrap();
+        assert!(keys.is_empty(), "{keys:?}");
+        assert!(config.raw.proxies["nightly"].revalidate());
+        assert!(!config.raw.proxies["hashicorp"].revalidate());
+        let (_, errors) = config.validate_with_config_path(None);
+        let refused: Vec<_> = errors
+            .iter()
+            .filter(|e| e.contains(".revalidate is a raw.proxies key only"))
+            .collect();
+        assert_eq!(refused.len(), 2, "{errors:?}");
+        assert!(refused.iter().any(|e| e.starts_with("rpm.proxies.fedora.")));
+        assert!(refused.iter().any(|e| e.starts_with("deb.proxies.debian.")));
     }
 
     #[test]
