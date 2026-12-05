@@ -11,8 +11,8 @@ use crate::registry::spool::{spool_follower, write_spool, SpoolFile, SpoolStatus
 use crate::registry::{
     content_length, method_not_allowed, proxied_repo_conflict, proxy_fetch_response,
     read_validators, sha256_of_file, stream_body_to_file, stream_temp_dir, upstream_too_large,
-    validators_key, write_validator_sidecar, ProxyError, Retry, StreamOutcome, TempFileGuard,
-    Timeouts, UpstreamMiss, Validators,
+    validators_key, write_validator_sidecar, On429, ProxyError, Retry, StreamOutcome,
+    TempFileGuard, Timeouts, UpstreamMiss, Validators,
 };
 use crate::storage::{Recorded, StorageError};
 use crate::validation::validate_storage_key;
@@ -594,7 +594,7 @@ async fn fetch(
     proxy_fetch_response(
         &state.http_client,
         (method, url.as_str()),
-        (timeouts, retry),
+        (timeouts, retry, On429::RateLimited),
         entry.auth().map(UpstreamAuth::Basic),
         condition,
         (

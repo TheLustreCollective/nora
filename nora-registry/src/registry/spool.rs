@@ -1,8 +1,8 @@
 // Copyright (c) 2026 The NORA Authors
 // SPDX-License-Identifier: MIT
 
-//! A temp file an upstream body is written into and hashed as it comes; raw responses read it as
-//! it grows.
+//! A temp file an upstream body is written into and hashed as it comes; Docker and raw responses
+//! read it as it grows.
 
 use crate::registry::{ProxyError, TempFileGuard};
 use axum::body::Bytes;
@@ -43,13 +43,9 @@ impl SpoolFile {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
 pub(crate) enum Unspooled {
-    #[error("upstream file is larger than the size limit")]
     TooLarge,
-    #[error(transparent)]
     Upstream(reqwest::Error),
-    #[error(transparent)]
     Disk(std::io::Error),
 }
 

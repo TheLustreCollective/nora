@@ -992,12 +992,12 @@ pub(crate) async fn proxy_fetch_on_429(
 /// Send `method` to `url` with the request header `header`, and hand back the response once the
 /// headers are in, for a caller that reads the body itself. The breaker's verdict is given at the
 /// headers: a body that breaks off later is the caller's. `timeouts.whole` bounds the body too. An
-/// upstream `429` is a rate limit; each other 4xx, and each 3xx not followed (a `304`), is
-/// `Upstream` of its status.
+/// upstream `429` is `on_429`; each other 4xx, and each 3xx not followed (a `304`), is `Upstream`
+/// of its status.
 pub(crate) async fn proxy_fetch_response(
     client: &reqwest::Client,
     (method, url): (&reqwest::Method, &str),
-    (timeouts, retry): (Timeouts, Retry),
+    (timeouts, retry, on_429): (Timeouts, Retry, On429),
     auth: Option<UpstreamAuth<'_>>,
     header: Option<(&str, &str)>,
     (cb, scope): (&CircuitBreakerRegistry, BreakerScope<'_>),
@@ -1005,7 +1005,7 @@ pub(crate) async fn proxy_fetch_response(
     proxy_fetch_core_with(
         client,
         (method, url),
-        (timeouts, retry, On429::RateLimited, On4xx::Status),
+        (timeouts, retry, on_429, On4xx::Status),
         auth,
         header,
         (
@@ -1133,7 +1133,7 @@ pub(crate) enum Refusal {
 pub(crate) struct Spooled {
     path: std::path::PathBuf,
     sha256: String,
-    _guard: TempFileGuard,
+    guard: TempFileGuard,
 }
 
 struct Download {
@@ -1424,6 +1424,7 @@ impl RepoProxyFile<'_> {
             (
                 Timeouts::whole(Duration::from_secs(self.timeout_secs)),
                 Retry::Once,
+                On429::NotFound,
             ),
             self.auth,
             None,
@@ -1477,11 +1478,7 @@ async fn fill_package(
             return Filled::Refused(Refusal::NotStored);
         }
     };
-    let spool::SpoolFile {
-        path,
-        file,
-        mut guard,
-    } = spool;
+    let spool::SpoolFile { path, file, guard } = spool;
     let sha256 = match spool::write_spool(response, file, |_| {}, limit).await {
         Ok(sha256) => sha256,
         Err(spool::Unspooled::TooLarge) => return Filled::Refused(Refusal::TooLarge),
@@ -1494,12 +1491,13 @@ async fn fill_package(
             return Filled::Refused(Refusal::NotStored);
         }
     };
+    let mut spooled = Spooled {
+        path,
+        sha256,
+        guard,
+    };
     if !store {
-        return Filled::Unstored(std::sync::Arc::new(Spooled {
-            path,
-            sha256,
-            _guard: guard,
-        }));
+        return Filled::Unstored(std::sync::Arc::new(spooled));
     }
     let lock = state.publish_lock(key);
     let _held = lock.lock().await;
@@ -1508,17 +1506,22 @@ async fn fill_package(
     }
     match state
         .storage
-        .put_from_path(key, &path, Some(&sha256), &Annotations::default())
+        .put_from_path(
+            key,
+            &spooled.path,
+            Some(&spooled.sha256),
+            &Annotations::default(),
+        )
         .await
     {
         Ok(()) => {
-            guard.disarm();
+            spooled.guard.disarm();
             state.repo_index.invalidate(registry);
             Filled::Stored
         }
         Err(e) => {
-            tracing::error!(registry, key, error = %e, "Failed to store upstream package");
-            Filled::Refused(Refusal::NotStored)
+            tracing::error!(registry, key, error = %e, "Failed to store upstream package, serving the downloaded file");
+            Filled::Unstored(std::sync::Arc::new(spooled))
         }
     }
 }
