@@ -1226,9 +1226,11 @@ impl RepoProxyFile<'_> {
     }
 
     pub(crate) async fn package(self, max_file_size: u64) -> Response {
-        if let Ok(stored) = self.state.storage.get_reader(&self.key).await {
+        if let Ok((len, recorded, reader)) = self.state.storage.get_reader(&self.key).await {
             self.record(RepoPull::CacheHit);
-            return self.serve_stored(stored, "cache").await;
+            return self
+                .serve_stored((len, recorded.sha256, reader), "cache")
+                .await;
         }
         let filled = match self.fill(max_file_size).await {
             Ok(filled) => filled,
@@ -1236,9 +1238,10 @@ impl RepoProxyFile<'_> {
         };
         match filled {
             Filled::Stored => match self.state.storage.get_reader(&self.key).await {
-                Ok(stored) => {
+                Ok((len, recorded, reader)) => {
                     self.record(RepoPull::ProxyFetch);
-                    self.serve_stored(stored, &self.url).await
+                    self.serve_stored((len, recorded.sha256, reader), &self.url)
+                        .await
                 }
                 Err(e) => {
                     tracing::error!(registry = self.registry, key = %self.key, error = %e, "Failed to read stored upstream package");
@@ -1361,6 +1364,7 @@ impl RepoProxyFile<'_> {
             .storage
             .get_reader(&self.key)
             .await
+            .map(|(len, recorded, reader)| (len, recorded.sha256, reader))
             .map_err(|e| failed(&e))
     }
 
@@ -1568,7 +1572,12 @@ async fn fill_package(
     }
     match state
         .storage
-        .put_from_path(key, &spooled.path, Some(&spooled.sha256))
+        .put_from_path(
+            key,
+            &spooled.path,
+            Some(&spooled.sha256),
+            &nora_registry::annotations::Annotations::default(),
+        )
         .await
     {
         Ok(()) => {

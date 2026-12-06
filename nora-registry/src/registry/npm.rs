@@ -5753,21 +5753,27 @@ mod integration_tests {
             async fn get(
                 &self,
                 key: &str,
-            ) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
+            ) -> crate::storage::Result<(axum::body::Bytes, crate::storage::Recorded)> {
                 if key == PACKUMENT_KEY {
                     return Err(crate::storage::StorageError::NotFound);
                 }
                 self.inner.get(key).await
             }
-            async fn put(&self, k: &str, d: &[u8], sha256: &str) -> crate::storage::Result<()> {
+            async fn put(
+                &self,
+                k: &str,
+                d: &[u8],
+                sha256: &str,
+                annotations: &nora_registry::annotations::Annotations,
+            ) -> crate::storage::Result<()> {
                 self.writes
                     .lock()
                     .expect("writes mutex")
                     .push((k.to_string(), String::from_utf8_lossy(d).to_string()));
-                self.inner.put(k, d, sha256).await
+                self.inner.put(k, d, sha256, annotations).await
             }
-            async fn pin(&self, k: &str) -> Option<String> {
-                self.inner.pin(k).await
+            async fn recorded(&self, k: &str) -> crate::storage::Recorded {
+                self.inner.recorded(k).await
             }
             async fn delete(&self, k: &str) -> crate::storage::Result<()> {
                 self.inner.delete(k).await
@@ -5798,8 +5804,9 @@ mod integration_tests {
                 k: &str,
                 src: &std::path::Path,
                 sha256: Option<&str>,
+                annotations: &nora_registry::annotations::Annotations,
             ) -> crate::storage::Result<()> {
-                self.inner.put_from_path(k, src, sha256).await
+                self.inner.put_from_path(k, src, sha256, annotations).await
             }
             async fn copy(
                 &self,
@@ -5814,7 +5821,7 @@ mod integration_tests {
                 k: &str,
             ) -> crate::storage::Result<(
                 u64,
-                Option<String>,
+                crate::storage::Recorded,
                 std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
             )> {
                 self.inner.get_reader(k).await
@@ -5908,7 +5915,7 @@ mod integration_tests {
             async fn get(
                 &self,
                 key: &str,
-            ) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
+            ) -> crate::storage::Result<(axum::body::Bytes, crate::storage::Recorded)> {
                 let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                 self.peak.fetch_max(now, Ordering::SeqCst);
                 // Hold the slot briefly so overlapping reads actually overlap.
@@ -5917,11 +5924,17 @@ mod integration_tests {
                 self.in_flight.fetch_sub(1, Ordering::SeqCst);
                 out
             }
-            async fn put(&self, k: &str, d: &[u8], sha256: &str) -> crate::storage::Result<()> {
-                self.inner.put(k, d, sha256).await
+            async fn put(
+                &self,
+                k: &str,
+                d: &[u8],
+                sha256: &str,
+                annotations: &nora_registry::annotations::Annotations,
+            ) -> crate::storage::Result<()> {
+                self.inner.put(k, d, sha256, annotations).await
             }
-            async fn pin(&self, k: &str) -> Option<String> {
-                self.inner.pin(k).await
+            async fn recorded(&self, k: &str) -> crate::storage::Recorded {
+                self.inner.recorded(k).await
             }
             async fn delete(&self, k: &str) -> crate::storage::Result<()> {
                 self.inner.delete(k).await
@@ -5952,8 +5965,9 @@ mod integration_tests {
                 k: &str,
                 src: &std::path::Path,
                 sha256: Option<&str>,
+                annotations: &nora_registry::annotations::Annotations,
             ) -> crate::storage::Result<()> {
-                self.inner.put_from_path(k, src, sha256).await
+                self.inner.put_from_path(k, src, sha256, annotations).await
             }
             async fn copy(
                 &self,
@@ -5968,7 +5982,7 @@ mod integration_tests {
                 k: &str,
             ) -> crate::storage::Result<(
                 u64,
-                Option<String>,
+                crate::storage::Recorded,
                 std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
             )> {
                 self.inner.get_reader(k).await
@@ -9124,14 +9138,20 @@ mod release_age_first_seen {
 
     #[async_trait::async_trait]
     impl crate::storage::StorageBackend for Racing {
-        async fn put(&self, key: &str, data: &[u8], sha256: &str) -> crate::storage::Result<()> {
-            self.inner.put(key, data, sha256).await
+        async fn put(
+            &self,
+            key: &str,
+            data: &[u8],
+            sha256: &str,
+            annotations: &nora_registry::annotations::Annotations,
+        ) -> crate::storage::Result<()> {
+            self.inner.put(key, data, sha256, annotations).await
         }
 
         async fn get(
             &self,
             key: &str,
-        ) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
+        ) -> crate::storage::Result<(axum::body::Bytes, crate::storage::Recorded)> {
             let got = self.inner.get(key).await;
             if key == self.key {
                 self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -9139,19 +9159,34 @@ mod release_age_first_seen {
                 if let Some(l) = landing {
                     let validators = serde_json::to_vec(&l.validators).unwrap();
                     self.inner
-                        .put(key, &l.body, &Self::sha(&l.body))
+                        .put(
+                            key,
+                            &l.body,
+                            &Self::sha(&l.body),
+                            &nora_registry::annotations::Annotations::default(),
+                        )
                         .await
                         .unwrap();
                     let origin = super::origin_key(key);
                     if let Some(record) = &l.provenance {
                         self.inner
-                            .put(&origin, record.as_bytes(), &Self::sha(record.as_bytes()))
+                            .put(
+                                &origin,
+                                record.as_bytes(),
+                                &Self::sha(record.as_bytes()),
+                                &nora_registry::annotations::Annotations::default(),
+                            )
                             .await
                             .unwrap();
                     }
                     let sidecar = super::validators_key(key);
                     self.inner
-                        .put(&sidecar, &validators, &Self::sha(&validators))
+                        .put(
+                            &sidecar,
+                            &validators,
+                            &Self::sha(&validators),
+                            &nora_registry::annotations::Annotations::default(),
+                        )
                         .await
                         .unwrap();
                 }
@@ -9159,8 +9194,8 @@ mod release_age_first_seen {
             got
         }
 
-        async fn pin(&self, key: &str) -> Option<String> {
-            self.inner.pin(key).await
+        async fn recorded(&self, key: &str) -> crate::storage::Recorded {
+            self.inner.recorded(key).await
         }
 
         async fn delete(&self, key: &str) -> crate::storage::Result<()> {
@@ -9192,8 +9227,11 @@ mod release_age_first_seen {
             key: &str,
             src: &std::path::Path,
             sha256: Option<&str>,
+            annotations: &nora_registry::annotations::Annotations,
         ) -> crate::storage::Result<()> {
-            self.inner.put_from_path(key, src, sha256).await
+            self.inner
+                .put_from_path(key, src, sha256, annotations)
+                .await
         }
 
         async fn copy(
@@ -9210,7 +9248,7 @@ mod release_age_first_seen {
             key: &str,
         ) -> crate::storage::Result<(
             u64,
-            Option<String>,
+            crate::storage::Recorded,
             std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
         )> {
             self.inner.get_reader(key).await
@@ -9769,17 +9807,23 @@ mod published_and_upstream_keys {
         async fn get(
             &self,
             k: &str,
-        ) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
+        ) -> crate::storage::Result<(axum::body::Bytes, crate::storage::Recorded)> {
             self.inner.get(k).await
         }
-        async fn put(&self, k: &str, d: &[u8], sha256: &str) -> crate::storage::Result<()> {
+        async fn put(
+            &self,
+            k: &str,
+            d: &[u8],
+            sha256: &str,
+            annotations: &nora_registry::annotations::Annotations,
+        ) -> crate::storage::Result<()> {
             if self.published_put_fails && k.ends_with("/metadata.json") {
                 return Err(crate::storage::StorageError::Network("put failed".into()));
             }
-            self.inner.put(k, d, sha256).await
+            self.inner.put(k, d, sha256, annotations).await
         }
-        async fn pin(&self, k: &str) -> Option<String> {
-            self.inner.pin(k).await
+        async fn recorded(&self, k: &str) -> crate::storage::Recorded {
+            self.inner.recorded(k).await
         }
         async fn delete(&self, k: &str) -> crate::storage::Result<()> {
             self.inner.delete(k).await
@@ -9815,8 +9859,9 @@ mod published_and_upstream_keys {
             k: &str,
             src: &std::path::Path,
             sha256: Option<&str>,
+            annotations: &nora_registry::annotations::Annotations,
         ) -> crate::storage::Result<()> {
-            self.inner.put_from_path(k, src, sha256).await
+            self.inner.put_from_path(k, src, sha256, annotations).await
         }
         async fn copy(&self, s: &str, d: &str, sha256: Option<&str>) -> crate::storage::Result<()> {
             self.inner.copy(s, d, sha256).await
@@ -9826,7 +9871,7 @@ mod published_and_upstream_keys {
             k: &str,
         ) -> crate::storage::Result<(
             u64,
-            Option<String>,
+            crate::storage::Recorded,
             std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
         )> {
             self.inner.get_reader(k).await
@@ -12960,18 +13005,24 @@ mod own_links_follow_the_serving_instance {
 
     #[async_trait::async_trait]
     impl crate::storage::StorageBackend for CountTarballLists {
-        async fn put(&self, k: &str, d: &[u8], sha256: &str) -> crate::storage::Result<()> {
-            self.inner.put(k, d, sha256).await
+        async fn put(
+            &self,
+            k: &str,
+            d: &[u8],
+            sha256: &str,
+            annotations: &nora_registry::annotations::Annotations,
+        ) -> crate::storage::Result<()> {
+            self.inner.put(k, d, sha256, annotations).await
         }
         async fn get(
             &self,
             k: &str,
-        ) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
+        ) -> crate::storage::Result<(axum::body::Bytes, crate::storage::Recorded)> {
             self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.get(k).await
         }
-        async fn pin(&self, k: &str) -> Option<String> {
-            self.inner.pin(k).await
+        async fn recorded(&self, k: &str) -> crate::storage::Recorded {
+            self.inner.recorded(k).await
         }
         async fn delete(&self, k: &str) -> crate::storage::Result<()> {
             self.inner.delete(k).await
@@ -13006,8 +13057,9 @@ mod own_links_follow_the_serving_instance {
             k: &str,
             src: &std::path::Path,
             sha256: Option<&str>,
+            annotations: &nora_registry::annotations::Annotations,
         ) -> crate::storage::Result<()> {
-            self.inner.put_from_path(k, src, sha256).await
+            self.inner.put_from_path(k, src, sha256, annotations).await
         }
         async fn copy(
             &self,
@@ -13022,7 +13074,7 @@ mod own_links_follow_the_serving_instance {
             k: &str,
         ) -> crate::storage::Result<(
             u64,
-            Option<String>,
+            crate::storage::Recorded,
             std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
         )> {
             self.inner.get_reader(k).await
@@ -15960,14 +16012,28 @@ mod revalidation_1064_round3 {
             };
             if let Some((k, data, _)) = armed {
                 let sha = hex::encode(sha2::Sha256::digest(&data));
-                self.inner.put(&k, &data, &sha).await.unwrap();
+                self.inner
+                    .put(
+                        &k,
+                        &data,
+                        &sha,
+                        &nora_registry::annotations::Annotations::default(),
+                    )
+                    .await
+                    .unwrap();
             }
         }
     }
 
     #[async_trait]
     impl StorageBackend for Observed {
-        async fn put(&self, key: &str, data: &[u8], sha256: &str) -> StoreResult<()> {
+        async fn put(
+            &self,
+            key: &str,
+            data: &[u8],
+            sha256: &str,
+            annotations: &nora_registry::annotations::Annotations,
+        ) -> StoreResult<()> {
             let refuse = {
                 let mut armed = self.refuse_once.lock().unwrap();
                 if armed.as_deref() == Some(key) {
@@ -15980,9 +16046,12 @@ mod revalidation_1064_round3 {
             if refuse {
                 return Err(StorageError::Network("provenance write refused".into()));
             }
-            self.inner.put(key, data, sha256).await
+            self.inner.put(key, data, sha256, annotations).await
         }
-        async fn get(&self, key: &str) -> StoreResult<(axum::body::Bytes, Option<String>)> {
+        async fn get(
+            &self,
+            key: &str,
+        ) -> StoreResult<(axum::body::Bytes, crate::storage::Recorded)> {
             self.before_read(key).await?;
             self.inject_before_read(key).await;
             self.count(key);
@@ -15993,7 +16062,7 @@ mod revalidation_1064_round3 {
             key: &str,
         ) -> StoreResult<(
             u64,
-            Option<String>,
+            crate::storage::Recorded,
             std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
         )> {
             self.before_read(key).await?;
@@ -16001,8 +16070,8 @@ mod revalidation_1064_round3 {
             self.count(key);
             self.inner.get_reader(key).await
         }
-        async fn pin(&self, key: &str) -> Option<String> {
-            self.inner.pin(key).await
+        async fn recorded(&self, key: &str) -> crate::storage::Recorded {
+            self.inner.recorded(key).await
         }
         async fn delete(&self, key: &str) -> StoreResult<()> {
             self.inner.delete(key).await
@@ -16034,8 +16103,11 @@ mod revalidation_1064_round3 {
             key: &str,
             src: &Path,
             sha256: Option<&str>,
+            annotations: &nora_registry::annotations::Annotations,
         ) -> StoreResult<()> {
-            self.inner.put_from_path(key, src, sha256).await
+            self.inner
+                .put_from_path(key, src, sha256, annotations)
+                .await
         }
         async fn copy(&self, src: &str, dst: &str, sha256: Option<&str>) -> StoreResult<()> {
             self.inner.copy(src, dst, sha256).await
@@ -16813,18 +16885,24 @@ mod meta_writes_tests {
 
     #[async_trait::async_trait]
     impl StorageBackend for Interleaving {
-        async fn put(&self, key: &str, data: &[u8], sha256: &str) -> StoreResult<()> {
+        async fn put(
+            &self,
+            key: &str,
+            data: &[u8],
+            sha256: &str,
+            annotations: &nora_registry::annotations::Annotations,
+        ) -> StoreResult<()> {
             if key == KEY && self.pausing.load(SeqCst) {
                 self.held_read().await;
             }
-            let put = self.inner.put(key, data, sha256).await;
+            let put = self.inner.put(key, data, sha256, annotations).await;
             if key == validators_key(KEY) && self.pausing.swap(false, SeqCst) {
                 self.sidecar_written.notify_waiters();
             }
             put
         }
 
-        async fn get(&self, key: &str) -> StoreResult<(Bytes, Option<String>)> {
+        async fn get(&self, key: &str) -> StoreResult<(Bytes, crate::storage::Recorded)> {
             let watched = key == validators_key(KEY) || key == origin_key(KEY);
             let armed = if watched {
                 self.armed.lock().unwrap().take()
@@ -16846,10 +16924,23 @@ mod meta_writes_tests {
             match armed {
                 None | Some(Armed::Pause(_)) => self.inner.get(key).await,
                 Some(Armed::Replace(body, record)) => {
-                    self.inner.put(KEY, &body, &Self::sha(&body)).await.unwrap();
+                    self.inner
+                        .put(
+                            KEY,
+                            &body,
+                            &Self::sha(&body),
+                            &nora_registry::annotations::Annotations::default(),
+                        )
+                        .await
+                        .unwrap();
                     let record = record.into_bytes();
                     self.inner
-                        .put(&origin_key(KEY), &record, &Self::sha(&record))
+                        .put(
+                            &origin_key(KEY),
+                            &record,
+                            &Self::sha(&record),
+                            &nora_registry::annotations::Annotations::default(),
+                        )
                         .await
                         .unwrap();
                     self.inner.get(key).await
@@ -16857,8 +16948,8 @@ mod meta_writes_tests {
             }
         }
 
-        async fn pin(&self, key: &str) -> Option<String> {
-            self.inner.pin(key).await
+        async fn recorded(&self, key: &str) -> crate::storage::Recorded {
+            self.inner.recorded(key).await
         }
 
         async fn delete(&self, key: &str) -> StoreResult<()> {
@@ -16890,8 +16981,11 @@ mod meta_writes_tests {
             key: &str,
             src: &Path,
             sha256: Option<&str>,
+            annotations: &nora_registry::annotations::Annotations,
         ) -> StoreResult<()> {
-            self.inner.put_from_path(key, src, sha256).await
+            self.inner
+                .put_from_path(key, src, sha256, annotations)
+                .await
         }
 
         async fn copy(&self, src: &str, dst: &str, sha256: Option<&str>) -> StoreResult<()> {
@@ -16903,7 +16997,7 @@ mod meta_writes_tests {
             key: &str,
         ) -> StoreResult<(
             u64,
-            Option<String>,
+            crate::storage::Recorded,
             Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
         )> {
             self.inner.get_reader(key).await
