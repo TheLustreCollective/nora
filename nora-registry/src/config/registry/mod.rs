@@ -73,6 +73,8 @@ pub struct RepoProxy {
     pub url: String,
     #[serde(default, skip_serializing)]
     pub auth: Option<ProtectedString>,
+    #[serde(default)]
+    pub revalidate: bool,
 }
 
 impl RepoProxyEntry {
@@ -86,6 +88,12 @@ impl RepoProxyEntry {
         match self {
             RepoProxyEntry::Simple(_) => None,
             RepoProxyEntry::Full(p) => crate::secrets::expose_opt(&p.auth),
+        }
+    }
+    pub fn revalidate(&self) -> bool {
+        match self {
+            RepoProxyEntry::Simple(_) => false,
+            RepoProxyEntry::Full(p) => p.revalidate,
         }
     }
 }
@@ -102,6 +110,7 @@ pub(in crate::config) fn parse_repo_proxies_env(
                 Some((url, auth)) => RepoProxyEntry::Full(RepoProxy {
                     url: url.to_string(),
                     auth: Some(ProtectedString::from(auth)),
+                    revalidate: false,
                 }),
                 None => RepoProxyEntry::Simple(rest.to_string()),
             };

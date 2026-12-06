@@ -15,13 +15,17 @@ pub struct RawConfig {
     #[serde(default = "default_raw_cache_control")]
     pub cache_control: String,
     /// Pull-through upstreams: path prefix (the first segment after `/raw/`) → upstream base
-    /// URL. A file under a prefix is fetched once on a miss and served from storage after;
-    /// uploads under it are refused.
+    /// URL. Uploads under a prefix are refused.
     #[serde(default)]
     pub proxies: BTreeMap<String, RepoProxyEntry>,
     /// Seconds one upstream download may take, the body included.
     #[serde(default = "default_raw_proxy_timeout")]
     pub proxy_timeout: u64,
+    /// Seconds a check of a stored file waits for the upstream headers (`proxy_timeout`, if
+    /// lower) before the stored copy is served stale. A changed file's body keeps
+    /// `proxy_timeout`.
+    #[serde(default = "default_raw_revalidate_timeout")]
+    pub revalidate_timeout: u64,
 }
 
 fn default_raw_enabled() -> bool {
@@ -40,6 +44,10 @@ fn default_raw_proxy_timeout() -> u64 {
     120
 }
 
+fn default_raw_revalidate_timeout() -> u64 {
+    5
+}
+
 impl Default for RawConfig {
     fn default() -> Self {
         Self {
@@ -48,6 +56,7 @@ impl Default for RawConfig {
             cache_control: default_raw_cache_control(),
             proxies: BTreeMap::new(),
             proxy_timeout: default_raw_proxy_timeout(),
+            revalidate_timeout: default_raw_revalidate_timeout(),
         }
     }
 }
@@ -68,6 +77,13 @@ impl RawConfig {
         }
         if let Ok(val) = env::var("NORA_RAW_PROXY_TIMEOUT") {
             super::super::parse_env_warn("NORA_RAW_PROXY_TIMEOUT", &val, &mut self.proxy_timeout);
+        }
+        if let Ok(val) = env::var("NORA_RAW_REVALIDATE_TIMEOUT") {
+            super::super::parse_env_warn(
+                "NORA_RAW_REVALIDATE_TIMEOUT",
+                &val,
+                &mut self.revalidate_timeout,
+            );
         }
     }
 
