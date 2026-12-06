@@ -621,7 +621,8 @@ mod tests {
         let record = crate::registry::raw::pin_record_key("up/tool.zip");
 
         let get = with_bearer(&ctx, Method::GET, "/raw/up/tool.zip", &admin).await;
-        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(&crate::test_helpers::body_bytes(get).await[..], b"old");
+        ctx.state.cache_writes.settled().await;
         assert_eq!(
             post_bearer(&ctx, UNPIN_URI, &admin).await,
             StatusCode::NO_CONTENT
@@ -638,6 +639,7 @@ mod tests {
         let get = with_bearer(&ctx, Method::GET, "/raw/up/tool.zip", &admin).await;
         assert_eq!(get.status(), StatusCode::OK);
         assert_eq!(&crate::test_helpers::body_bytes(get).await[..], b"new");
+        ctx.state.cache_writes.settled().await;
         assert_eq!(
             &ctx.state.storage.get(&record).await.unwrap()[..],
             sha256(b"new").as_bytes()
@@ -650,7 +652,8 @@ mod tests {
         let admin = mint(&ctx, Role::Admin);
         let write = mint(&ctx, Role::Write);
         let get = with_bearer(&ctx, Method::GET, "/raw/up/tool.zip", &admin).await;
-        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(&crate::test_helpers::body_bytes(get).await[..], b"old");
+        ctx.state.cache_writes.settled().await;
 
         assert_eq!(
             post_bearer(&ctx, UNPIN_URI, &write).await,

@@ -71,6 +71,7 @@ pub(crate) enum Unspooled {
 pub(crate) async fn write_spool(
     mut response: reqwest::Response,
     mut file: tokio::fs::File,
+    mut on_written: impl FnMut(u64),
     limit: u64,
 ) -> Result<String, Unspooled> {
     use sha2::Digest;
@@ -84,6 +85,8 @@ pub(crate) async fn write_spool(
         }
         hasher.update(&chunk);
         file.write_all(&chunk).await.map_err(Unspooled::Disk)?;
+        file.flush().await.map_err(Unspooled::Disk)?;
+        on_written(written);
     }
     // put_from_path commits by rename on the local backend: the bytes reach the disk first.
     file.sync_all().await.map_err(Unspooled::Disk)?;
