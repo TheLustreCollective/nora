@@ -264,6 +264,7 @@ pub(crate) struct RawSpool {
     path: std::path::PathBuf,
     status: watch::Receiver<SpoolStatus>,
     content_length: Option<u64>,
+    annotations: Annotations,
 }
 
 /// What a stored proxied file is held to.
@@ -283,6 +284,7 @@ struct OwnFill {
     spool: SpoolFile,
     progress: watch::Sender<SpoolStatus>,
     follower: tokio::fs::File,
+    annotations: Annotations,
 }
 
 #[derive(Clone, Copy)]
@@ -482,6 +484,7 @@ async fn whole_fill(
     (entry, rest): (&RepoProxyEntry, &str),
 ) -> Result<(), Refusal> {
     let (url, response) = first_download(state, (entry, rest)).await?;
+    let annotations = upstream_annotations(&url, response.headers());
     let SpoolFile {
         path: spooled,
         file,
@@ -496,7 +499,7 @@ async fn whole_fill(
         key,
         path,
         (&spooled, &sha256),
-        &Held::Recorded,
+        (&Held::Recorded, &annotations),
         &mut guard,
     )
     .await
@@ -659,10 +662,12 @@ async fn start_fill(
         Refusal::TempFile
     })?;
     let (progress, status) = watch::channel(SpoolStatus::default());
+    let annotations = upstream_annotations(url, response.headers());
     let share = RawSpool {
         path: spool.path.clone(),
         status,
         content_length: response.content_length(),
+        annotations: annotations.clone(),
     };
     let held = match entry.revalidate() {
         true => Held::Validated(validators_of(response.headers())),
@@ -676,8 +681,16 @@ async fn start_fill(
             spool,
             progress,
             follower,
+            annotations,
         },
     ))
+}
+
+fn upstream_annotations(url: &reqwest::Url, headers: &HeaderMap) -> Annotations {
+    Annotations::from_headers(headers).unwrap_or_else(|e| {
+        tracing::warn!(url = %url, error = %e, "Raw upstream annotations break the rules, dropped");
+        Annotations::default()
+    })
 }
 
 /// Start the task that writes the upstream body into the spool and stores the file. It is
@@ -698,6 +711,7 @@ fn spawn_fill(
         spool,
         progress,
         follower,
+        annotations,
     } = own;
     let (state, key, path) = (state.clone(), key.to_string(), path.to_string());
     let writes = state.cache_writes.clone();
@@ -715,7 +729,15 @@ fn spawn_fill(
         {
             Ok(sha256) => {
                 progress.send_modify(|s| s.done = Some(Ok(())));
-                let _ = store(&state, &key, &path, (&spooled, &sha256), &held, &mut guard).await;
+                let _ = store(
+                    &state,
+                    &key,
+                    &path,
+                    (&spooled, &sha256),
+                    (&held, &annotations),
+                    &mut guard,
+                )
+                .await;
                 drop(lease);
             }
             Err(refusal) => {
@@ -756,7 +778,7 @@ async fn store(
     key: &str,
     path: &str,
     (spooled, sha256): (&std::path::Path, &str),
-    held: &Held,
+    (held, annotations): (&Held, &Annotations),
     guard: &mut TempFileGuard,
 ) -> Result<(), Refusal> {
     let lock = state.publish_lock(key);
@@ -766,7 +788,7 @@ async fn store(
     }
     match state
         .storage
-        .put_from_path(key, spooled, Some(sha256), &Annotations::default())
+        .put_from_path(key, spooled, Some(sha256), annotations)
         .await
     {
         Ok(()) => {
@@ -850,6 +872,9 @@ fn spool_response(
     }
     if let Some(len) = share.content_length {
         builder = builder.header(header::CONTENT_LENGTH, len);
+    }
+    for (name, value) in share.annotations.response_headers() {
+        builder = builder.header(name, value);
     }
     builder
         .body(nora_registry::verified::open_world_stream_body(
@@ -1633,6 +1658,9 @@ fn relayed_head(
         .header(header::CACHE_CONTROL, &state.config.raw.cache_control);
     if let Some(len) = declared {
         builder = builder.header(header::CONTENT_LENGTH, len);
+    }
+    for (name, value) in upstream_annotations(url, response.headers()).response_headers() {
+        builder = builder.header(name, value);
     }
     builder
         .body(Body::empty())
@@ -5149,5 +5177,186 @@ mod proxy_tests {
                 assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{verb} {uri}");
             }
         }
+    }
+
+    const CALVER: &str = "2026120601";
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn annotated(answer: ResponseTemplate, calver: &str) -> ResponseTemplate {
+        answer
+            .insert_header("x-nora-meta-calver", calver)
+            .insert_header("x-nora-meta-commit", COMMIT)
+    }
+
+    fn assert_annotated(resp: &Response<Body>, calver: &str, what: &str) {
+        assert_eq!(resp.headers()["x-nora-meta-calver"], calver, "{what}");
+        assert_eq!(resp.headers()["x-nora-meta-commit"], COMMIT, "{what}");
+    }
+
+    fn annotation_headers(resp: &Response<Body>) -> Vec<String> {
+        resp.headers()
+            .keys()
+            .map(|name| name.as_str().to_string())
+            .filter(|name| name.starts_with("x-nora-meta-"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_first_download_passes_on_the_upstream_annotations_and_stores_them_with_the_file() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/tool.zip"))
+            .respond_with(annotated(
+                ResponseTemplate::new(200).set_body_bytes(b"tool".to_vec()),
+                CALVER,
+            ))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        Mock::given(method("HEAD"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&upstream)
+            .await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+
+        let miss = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(miss.status(), StatusCode::OK);
+        assert_annotated(&miss, CALVER, "streamed GET");
+        assert_eq!(&body_bytes(miss).await[..], b"tool");
+        ctx.state.cache_writes.settled().await;
+
+        let hit = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_annotated(&hit, CALVER, "stored GET");
+        assert_eq!(&body_bytes(hit).await[..], b"tool");
+        let head = send(&ctx.app, Method::HEAD, "/raw/up/tool.zip", "").await;
+        assert_annotated(&head, CALVER, "stored HEAD");
+    }
+
+    #[tokio::test]
+    async fn a_head_of_a_file_not_stored_passes_on_the_upstream_annotations() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .and(path("/tool.zip"))
+            .respond_with(annotated(ResponseTemplate::new(200), CALVER))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+
+        let head = send(&ctx.app, Method::HEAD, "/raw/up/tool.zip", "").await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_annotated(&head, CALVER, "relayed HEAD");
+        assert!(ctx.state.storage.stat("raw/up/tool.zip").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn with_revalidate_a_changed_file_brings_its_new_annotations_and_a_304_keeps_the_stored_ones(
+    ) {
+        let upstream = MockServer::start().await;
+        let first = ResponseTemplate::new(200)
+            .insert_header("etag", "\"v1\"")
+            .set_body_bytes(b"old".to_vec());
+        Mock::given(method("GET"))
+            .and(path("/tool.zip"))
+            .respond_with(annotated(first, CALVER))
+            .up_to_n_times(1)
+            .mount(&upstream)
+            .await;
+        let ctx = revalidated(&upstream.uri(), |_| {});
+
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(&body_bytes(get).await[..], b"old");
+        ctx.state.cache_writes.settled().await;
+        upstream.reset().await;
+        answers(&upstream, "tool.zip", "\"v1\"", ResponseTemplate::new(304)).await;
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_annotated(&get, CALVER, "304 of the first file");
+        assert_eq!(&body_bytes(get).await[..], b"old");
+
+        upstream.reset().await;
+        let changed = ResponseTemplate::new(200)
+            .insert_header("etag", "\"v2\"")
+            .set_body_bytes(b"new".to_vec());
+        answers(
+            &upstream,
+            "tool.zip",
+            "\"v1\"",
+            annotated(changed, "2026120602"),
+        )
+        .await;
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_annotated(&get, "2026120602", "changed file");
+        assert_eq!(&body_bytes(get).await[..], b"new");
+        ctx.state.cache_writes.settled().await;
+
+        answers(&upstream, "tool.zip", "\"v2\"", ResponseTemplate::new(304)).await;
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_annotated(&get, "2026120602", "304 of the changed file");
+        assert_eq!(&body_bytes(get).await[..], b"new");
+    }
+
+    #[tokio::test]
+    async fn a_whole_download_against_a_recorded_sha256_stores_the_upstream_annotations() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/tool.zip"))
+            .respond_with(annotated(
+                ResponseTemplate::new(200).set_body_bytes(b"tool".to_vec()),
+                CALVER,
+            ))
+            .mount(&upstream)
+            .await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(&body_bytes(get).await[..], b"tool");
+        ctx.state.cache_writes.settled().await;
+        let delete = send(&ctx.app, Method::DELETE, "/raw/up/tool.zip", "").await;
+        assert_eq!(delete.status(), StatusCode::NO_CONTENT);
+        assert!(ctx
+            .state
+            .storage
+            .stat(&super::pin_record_key("up/tool.zip"))
+            .await
+            .is_some());
+
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_annotated(&get, CALVER, "whole download");
+        assert_eq!(&body_bytes(get).await[..], b"tool");
+        let stored = ctx.state.storage.recorded("raw/up/tool.zip").await;
+        assert_eq!(
+            stored.annotations.iter().collect::<Vec<_>>(),
+            vec![("calver", CALVER), ("commit", COMMIT)]
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_annotations_that_break_the_rules_are_dropped_and_the_file_is_stored() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/tool.zip"))
+            .respond_with(
+                annotated(
+                    ResponseTemplate::new(200).set_body_bytes(b"tool".to_vec()),
+                    CALVER,
+                )
+                .insert_header("x-nora-meta-sha256", "x"),
+            )
+            .mount(&upstream)
+            .await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+
+        let miss = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(miss.status(), StatusCode::OK);
+        assert_eq!(annotation_headers(&miss), Vec::<String>::new());
+        assert_eq!(&body_bytes(miss).await[..], b"tool");
+        ctx.state.cache_writes.settled().await;
+
+        let hit = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(hit.status(), StatusCode::OK);
+        assert_eq!(annotation_headers(&hit), Vec::<String>::new());
+        assert_eq!(&body_bytes(hit).await[..], b"tool");
     }
 }

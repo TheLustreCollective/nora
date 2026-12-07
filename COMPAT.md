@@ -191,8 +191,10 @@ nightly = { url = "https://builds.example.com", revalidate = true }
 `GET /raw/hashicorp/terraform/1.16.1/terraform_1.16.1_linux_amd64.zip` is fetched on a miss from
 `https://releases.hashicorp.com/terraform/1.16.1/terraform_1.16.1_linux_amd64.zip`. The first
 request gets the file as it comes from the upstream, while NORA writes it and then stores it with
-its sha-256 pin; that response has no `ETag`, because the hash is known only at the end. A path
-below the base URL's own path keeps that path; no query string is sent.
+its sha-256 pin and the `X-Nora-Meta-*` annotations of the upstream answer; that response has
+those annotations and no `ETag`, because the hash is known only at the end. Upstream annotations
+that break the annotation rules are dropped with a warning, and the file is stored without them.
+A path below the base URL's own path keeps that path; no query string is sent.
 
 Without `revalidate` (the default), a stored file is immutable: each later `GET` and `HEAD` gets
 the stored file (ETag, `If-None-Match`, `Range`, streamed pin check) and the upstream is not asked.
@@ -266,13 +268,13 @@ second `GET` is the same file from storage.
 - `PUT` under a prefix answers 409. `DELETE` removes the stored copy (and its validators, with
   `revalidate = true`), so the next `GET` fetches the file again; `DELETE` of a file not stored is
   404.
-- `HEAD` of a file not stored sends `HEAD` to the upstream and answers with its `Content-Length`,
-  with no `ETag`; nothing is stored and no download starts. A declared length above
-  `raw.max_file_size` is 413. `HEAD` of a stored file answers from storage without `revalidate`.
+- `HEAD` of a file not stored sends `HEAD` to the upstream and answers with its `Content-Length`
+  and `X-Nora-Meta-*` annotations, with no `ETag`; nothing is stored and no download starts. A
+  declared length above `raw.max_file_size` is 413. `HEAD` of a stored file answers from storage without `revalidate`.
   With `revalidate = true` it sends `HEAD` to the upstream on the same validators: `304` answers
   from the stored file, a failure from the stored file with `x-nora-stale: true`; `200` answers
-  with the upstream's `Content-Length` and no `ETag`, and stores nothing; `404` or `410` removes
-  the stored copy and answers 404.
+  with the upstream's `Content-Length` and annotations and no `ETag`, and stores nothing; `404` or
+  `410` removes the stored copy and answers 404.
 - The curation blocklist applies before the upstream is asked. A path in an internal namespace is
   served from storage only and never asked of the upstream.
 - Retention does not touch a key under a prefix: a `raw` rule removes hosted versions only, in
