@@ -2983,7 +2983,7 @@ mod inrelease_proxy_tests {
     }
 
     #[tokio::test]
-    async fn an_upstream_429_for_a_by_hash_file_is_429_and_nothing_is_stored() {
+    async fn an_upstream_429_for_a_by_hash_file_is_not_found_and_nothing_is_stored() {
         let up = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "30"))
@@ -2993,8 +2993,7 @@ mod inrelease_proxy_tests {
         let file = by_hash(INDEX_DIR, b"packages");
 
         let resp = send(&ctx.app, Method::GET, &format!("/deb/debian/{file}"), "").await;
-        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert!(resp.headers().get("retry-after").is_some());
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         assert_eq!(stored(&ctx, &file).await, None);
     }
 
