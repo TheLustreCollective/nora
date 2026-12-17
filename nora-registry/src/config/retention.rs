@@ -13,9 +13,11 @@ pub struct RetentionRule {
     /// registry `all` enables; an opt-in format (hf) is pruned only by a rule that names it
     pub registry: String,
     /// Optional glob matched against the group name within the registry
-    /// (e.g. `myrepo/*` for one rpm/deb repository, `archive/*` for one raw
+    /// (e.g. `myrepo/*` for one rpm/deb repository, `archive` for one raw
     /// top-level prefix). Absent = rule applies to every group in the
-    /// registry. First matching rule wins, so put specific rules first.
+    /// registry, except the downloads under a `[raw.proxies]` prefix: only a
+    /// `raw` rule whose glob matches the prefix covers those.
+    /// First matching rule wins, so put specific rules first.
     #[serde(default)]
     pub name_glob: Option<String>,
     /// Keep the N most recent versions
