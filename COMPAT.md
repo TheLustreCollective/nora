@@ -277,8 +277,14 @@ second `GET` is the same file from storage.
   `410` removes the stored copy and answers 404.
 - The curation blocklist applies before the upstream is asked. A path in an internal namespace is
   served from storage only and never asked of the upstream.
-- Retention does not touch a key under a prefix: a `raw` rule removes hosted versions only, in
-  `retention-plan`, `retention-apply` and the scheduled run.
+- Retention removes downloaded files only under a prefix a rule names: `registry = "raw"` with a
+  `name_glob` that matches the prefix (`*-nightly`). Each file is its own version, named by its path
+  below the prefix: `older_than_days` counts from its last download, and `keep_last` counts files.
+  Its validators go with it and its recorded sha-256 stays, as with `DELETE`, and the next `GET`
+  fetches it again. A `raw` rule without `name_glob` and a `*` rule remove hosted versions only, and
+  a file uploaded before the prefix became a proxy is kept, unless its path still has the sha-256
+  record of an earlier download. `retention-plan`, `retention-apply` and the scheduled run do the
+  same.
 - No digest quarantine: `curation.quarantine` does not hold raw files.
 - A global `curation.min_release_age` is refused at startup while `[raw.proxies]` is set, even with
   a quarantine: an upstream file has no publish date NORA reads.

@@ -81,6 +81,33 @@ fn sidecar(key: &str) -> String {
     format!("{VALIDATORS_PREFIX}{key}")
 }
 
+/// The records a download under a `[raw.proxies]` prefix leaves beside its file: the upstream
+/// validators (`revalidate = true`) or the sha-256 of the first download. A file uploaded before
+/// its prefix became a proxy has neither, and no upstream to fetch it from again.
+pub(crate) struct DownloadRecords(std::collections::HashSet<String>);
+
+impl DownloadRecords {
+    pub(crate) async fn list(storage: &crate::storage::Storage) -> Result<Self, StorageError> {
+        let mut records = std::collections::HashSet::new();
+        for prefix in [VALIDATORS_PREFIX, PIN_RECORD_PREFIX] {
+            records.extend(storage.list_internal(prefix).await?);
+        }
+        Ok(Self(records))
+    }
+
+    /// Whether the file `raw/{path}` is a download.
+    pub(crate) fn has(&self, path: &str) -> bool {
+        self.0
+            .contains(&validators_key(&sidecar(&storage_key(path))))
+            || self.0.contains(&pin_record_key(path))
+    }
+}
+
+/// Remove the upstream validators of the stored copy `key`, under the lock of `key`.
+pub(crate) async fn remove_validators(storage: &crate::storage::Storage, key: &str) {
+    remove_sidecar(storage, &sidecar(key)).await;
+}
+
 fn validators_of(headers: &reqwest::header::HeaderMap) -> Validators {
     let value = |name| {
         headers
@@ -96,8 +123,8 @@ fn validators_of(headers: &reqwest::header::HeaderMap) -> Validators {
 }
 
 /// Remove the validator sidecar `sidecar`; a missing one is already removed.
-async fn remove_sidecar(state: &AppState, sidecar: &str) {
-    match state.storage.delete(&validators_key(sidecar)).await {
+async fn remove_sidecar(storage: &crate::storage::Storage, sidecar: &str) {
+    match storage.delete(&validators_key(sidecar)).await {
         Ok(()) | Err(crate::storage::StorageError::NotFound) => {}
         Err(e) => tracing::warn!(key = %sidecar, error = ?e, "failed to remove validator sidecar"),
     }
@@ -604,7 +631,7 @@ async fn remove_copy(state: &AppState, key: &str) {
         Ok(()) | Err(crate::storage::StorageError::NotFound) => {}
         Err(e) => tracing::error!(error = %e, key = %key, "Failed to remove raw upstream file"),
     }
-    remove_sidecar(state, &sidecar(key)).await;
+    remove_sidecar(&state.storage, &sidecar(key)).await;
     state.repo_index.invalidate("raw");
 }
 
@@ -1508,7 +1535,7 @@ async fn delete_file(
     match state.storage.delete(&key).await {
         Ok(()) => {
             if proxied(&state, &path).is_some_and(|(entry, _)| entry.revalidate()) {
-                remove_sidecar(&state, &sidecar(&key)).await;
+                remove_sidecar(&state.storage, &sidecar(&key)).await;
             }
             state.audit.log(AuditEntry::new(
                 "delete",
@@ -4342,6 +4369,51 @@ mod proxy_tests {
         assert_eq!(put.status(), StatusCode::OK);
         let get = send(&ctx.app, Method::GET, "/raw/mine/a.zip", "").await;
         assert_eq!(&body_bytes(get).await[..], b"x");
+    }
+
+    #[tokio::test]
+    async fn a_copy_retention_removed_is_fetched_again_on_the_next_request() {
+        for revalidate in [false, true] {
+            let upstream = tool_upstream(b"tool", &[("ETag", "\"v1\"")]).await;
+            let ctx = match revalidate {
+                true => revalidated(&upstream.uri(), |_| {}),
+                false => proxied(&upstream.uri(), |_| {}),
+            };
+            let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+            assert_eq!(&body_bytes(get).await[..], b"tool");
+            stored_pin(&ctx, "raw/up/tool.zip").await;
+            assert_eq!(
+                sidecar_of(&ctx, "raw/up/tool.zip").await.is_some(),
+                revalidate
+            );
+
+            let rules = [crate::config::RetentionRule {
+                registry: "raw".to_string(),
+                name_glob: Some("up".to_string()),
+                keep_last: Some(0),
+                older_than_days: None,
+                include_tags: vec![],
+                exclude_tags: vec![],
+            }];
+            let result = crate::retention::run_retention(
+                &ctx.state.storage,
+                &ctx.state.publish_locks,
+                None,
+                crate::retention::RetentionRun {
+                    rules: &rules,
+                    dry_run: false,
+                    raw_proxies: &ctx.state.config.raw.proxies,
+                },
+            )
+            .await;
+            assert_eq!(result.planned, 1, "revalidate = {revalidate}");
+            assert!(ctx.state.storage.stat("raw/up/tool.zip").await.is_none());
+            assert!(sidecar_of(&ctx, "raw/up/tool.zip").await.is_none());
+
+            let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+            assert_eq!(get.status(), StatusCode::OK);
+            assert_eq!(&body_bytes(get).await[..], b"tool");
+        }
     }
 
     #[tokio::test]

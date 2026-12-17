@@ -546,16 +546,34 @@ async fn sidecar_version(
 /// groups under `raw:{top}` with every key below the prefix belonging to the
 /// version — a directory of related files ages out as one unit. A file
 /// directly under `raw/{top}/` is its own single-key version. Keys at the
-/// root of `raw/` have no grouping and are never collected (never deleted), nor are keys under a
-/// `[raw.proxies]` prefix: a file there is a copy of one upstream file, not a version.
+/// root of `raw/` have no grouping and are never collected (never deleted).
+///
+/// A file under a `[raw.proxies]` prefix is a copy of one upstream file, so each is its own
+/// version, named by its path below the prefix, and only under a prefix a rule names
+/// ([`find_proxied_rule`]). One with no record of a download ([`DownloadRecords`]) was uploaded
+/// before the prefix became a proxy and is not collected: no download brings it back.
+///
+/// [`DownloadRecords`]: crate::registry::raw::DownloadRecords
 async fn collect_raw_versions(
     storage: &Storage,
     raw_proxies: &BTreeMap<String, RepoProxyEntry>,
+    rules: &[RetentionRule],
 ) -> std::result::Result<Vec<(String, Vec<VersionEntry>)>, ListingFailed> {
     let keys = storage
         .list_with_meta("raw/")
         .await
         .map_err(|e| listing_failed("raw/", &e))?;
+    let downloads = if raw_proxies
+        .keys()
+        .any(|prefix| find_proxied_rule(rules, prefix).is_some())
+    {
+        let records = crate::registry::raw::DownloadRecords::list(storage)
+            .await
+            .map_err(|e| listing_failed("the download records of raw/", &e))?;
+        Some(records)
+    } else {
+        None
+    };
 
     // group -> version -> (keys, max_mtime, total_size)
     let mut groups: std::collections::HashMap<
@@ -570,13 +588,19 @@ async fn collect_raw_versions(
         let (Some(top), Some(second)) = (segs.next(), segs.next()) else {
             continue; // file at raw/ root: ungrouped, never collected
         };
-        if raw_proxies.contains_key(top) {
-            continue;
-        }
+        let version = if raw_proxies.contains_key(top) {
+            let downloaded = downloads.as_ref().is_some_and(|d| d.has(rest));
+            if !downloaded || find_proxied_rule(rules, top).is_none() {
+                continue;
+            }
+            &rest[top.len() + 1..]
+        } else {
+            second
+        };
         let entry = groups
             .entry(format!("raw:{top}"))
             .or_default()
-            .entry(second.to_string())
+            .entry(version.to_string())
             .or_insert((Vec::new(), 0, 0));
         entry.0.push(key.clone());
         entry.1 = entry.1.max(meta.modified);
@@ -1151,7 +1175,7 @@ pub fn rule_label(rule: &RetentionRule) -> String {
 }
 
 /// What one retention run applies: the rules, whether it only plans, and the `[raw.proxies]`
-/// prefixes whose files it leaves.
+/// prefixes, whose files only a rule that names the prefix covers.
 #[derive(Clone, Copy)]
 pub struct RetentionRun<'a> {
     pub rules: &'a [RetentionRule],
@@ -1224,7 +1248,7 @@ pub async fn run_retention(
                 RegistryType::PyPI => collect_pypi_versions(storage).await.map(Collected::dated),
                 RegistryType::Rpm => collect_rpm_versions(storage).await.map(Collected::dated),
                 RegistryType::Deb => collect_deb_versions(storage).await.map(Collected::dated),
-                RegistryType::Raw => collect_raw_versions(storage, raw_proxies)
+                RegistryType::Raw => collect_raw_versions(storage, raw_proxies, rules)
                     .await
                     .map(Collected::dated),
                 _ => collect_hf_versions(storage).await.map(Collected::dated),
@@ -1264,9 +1288,15 @@ pub async fn run_retention(
     for (group_name, versions) in all_groups {
         // Find matching rule for this group
         let registry = group_name.split(':').next().unwrap_or("");
-        let rule = match find_matching_rule(rules, registry, &group_name) {
-            Some(r) => r,
-            None => continue,
+        let proxied_prefix = group_name
+            .strip_prefix("raw:")
+            .filter(|prefix| raw_proxies.contains_key(*prefix));
+        let rule = match proxied_prefix {
+            Some(prefix) => find_proxied_rule(rules, prefix),
+            None => find_matching_rule(rules, registry, &group_name),
+        };
+        let Some(rule) = rule else {
+            continue;
         };
 
         let mut plans = plan_deletions(versions, rule, now);
@@ -1287,7 +1317,14 @@ pub async fn run_retention(
                 {
                     break;
                 }
-                let keys = match delete_plan_keys(storage, publish_locks, &group_name, &plan).await
+                let keys = match delete_plan_keys(
+                    storage,
+                    publish_locks,
+                    &group_name,
+                    &plan,
+                    proxied_prefix.is_some(),
+                )
+                .await
                 {
                     Ok(Some(keys)) => keys,
                     Ok(None) => continue,
@@ -1676,6 +1713,7 @@ async fn delete_plan_keys(
     publish_locks: &PublishLocks,
     group_name: &str,
     plan: &DeletionPlan,
+    raw_proxied: bool,
 ) -> std::result::Result<Option<usize>, (crate::registry_type::RegistryType, ListingFailed)> {
     // LOCK-SAFE: tokio mutexes. The writers' lock is taken before any key's, as the handlers
     // take a shorter path's lock first; no holder of a key's lock waits for the writers' lock.
@@ -1714,6 +1752,9 @@ async fn delete_plan_keys(
         };
         if storage.delete(key).await.is_ok() {
             deleted += 1;
+            if raw_proxied {
+                crate::registry::raw::remove_validators(storage, key).await;
+            }
         }
     }
     Ok(Some(deleted))
@@ -1784,6 +1825,18 @@ fn find_matching_rule<'a>(
     rules.iter().find(|r| {
         (r.registry == registry || (r.registry == "*" && wildcard_covers(registry)))
             && r.name_glob.as_deref().is_none_or(|g| glob_match(g, name))
+    })
+}
+
+/// The first rule for a `[raw.proxies]` prefix: a `raw` rule whose `name_glob` matches it. A rule
+/// with no `name_glob`, or for `*`, is about hosted versions and leaves the prefix alone, so one
+/// written before the prefix became a proxy does not start to prune the copies under it.
+fn find_proxied_rule<'a>(rules: &'a [RetentionRule], prefix: &str) -> Option<&'a RetentionRule> {
+    rules.iter().find(|r| {
+        r.registry == "raw"
+            && r.name_glob
+                .as_deref()
+                .is_some_and(|glob| glob_match(glob, prefix))
     })
 }
 
@@ -4111,6 +4164,158 @@ mod format_retention_tests {
         }
     }
 
+    /// A store with `raw/{path}` for each of `files`: aged ten days if `aged`, and with the
+    /// record of a download if `record` names one.
+    async fn proxied_store(
+        files: &[(&str, bool, Option<&str>)],
+    ) -> crate::test_helpers::TestContext {
+        let ctx = create_test_context();
+        let old = SystemTime::now() - std::time::Duration::from_secs(10 * 86400);
+        for (path, aged, record) in files {
+            let key = format!("raw/{path}");
+            ctx.state.storage.put(&key, b"data").await.unwrap();
+            if let Some(record) = record {
+                ctx.state.storage.put(record, b"{}").await.unwrap();
+            }
+            if *aged {
+                std::fs::File::options()
+                    .write(true)
+                    .open(std::path::Path::new(&ctx.state.config.storage.path).join(&key))
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
+            }
+        }
+        ctx
+    }
+
+    async fn left(ctx: &crate::test_helpers::TestContext, prefix: &str) -> Vec<String> {
+        let storage = &ctx.state.storage;
+        let mut keys = match prefix.starts_with(".nora-") {
+            true => storage.list_internal(prefix).await.unwrap(),
+            false => storage.list(prefix).await.unwrap(),
+        };
+        keys.sort();
+        keys
+    }
+
+    fn proxies(prefixes: &[&str]) -> BTreeMap<String, RepoProxyEntry> {
+        prefixes
+            .iter()
+            .map(|p| {
+                let entry = RepoProxyEntry::Simple("https://upstream.invalid".to_string());
+                (p.to_string(), entry)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_raw_rule_that_names_a_proxied_prefix_removes_its_old_downloads_file_by_file() {
+        let ctx = proxied_store(&[
+            (
+                "tools-nightly/1.0/a.zip",
+                true,
+                Some(".nora-validators/raw/tools-nightly/1.0/a.zip.meta"),
+            ),
+            (
+                "tools-nightly/1.0/b.zip",
+                false,
+                Some(".nora-validators/raw/tools-nightly/1.0/b.zip.meta"),
+            ),
+            (
+                "tools-stable/1.0/a.zip",
+                true,
+                Some(".nora-validators/raw/tools-stable/1.0/a.zip.meta"),
+            ),
+        ])
+        .await;
+        let raw_proxies = proxies(&["tools-nightly", "tools-stable"]);
+        let rules = vec![rule("raw", Some("*-nightly"), None, Some(1))];
+        let run = |dry_run| {
+            run_retention(
+                &ctx.state.storage,
+                &ctx.state.publish_locks,
+                None,
+                RetentionRun {
+                    rules: &rules,
+                    dry_run,
+                    raw_proxies: &raw_proxies,
+                },
+            )
+        };
+
+        let planned = run(true).await;
+        assert_eq!(planned.planned, 1);
+        assert_eq!(planned.plans[0].0, "raw:tools-nightly");
+        assert_eq!(planned.plans[0].1[0].version_name, "1.0/a.zip");
+        assert_eq!(left(&ctx, "raw/").await.len(), 3);
+
+        assert_eq!(run(false).await.planned, 1);
+        assert_eq!(
+            left(&ctx, "raw/").await,
+            ["raw/tools-nightly/1.0/b.zip", "raw/tools-stable/1.0/a.zip"]
+        );
+        assert_eq!(
+            left(&ctx, ".nora-validators/").await,
+            [
+                ".nora-validators/raw/tools-nightly/1.0/b.zip.meta",
+                ".nora-validators/raw/tools-stable/1.0/a.zip.meta"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_uploaded_before_its_prefix_became_a_proxy_is_kept() {
+        let pin = crate::registry::raw::pin_record_key("up/pinned.zip");
+        let ctx = proxied_store(&[
+            ("up/uploaded.zip", true, None),
+            ("up/pinned.zip", true, Some(&pin)),
+        ])
+        .await;
+        let rules = vec![rule("raw", Some("up"), Some(0), None)];
+        let result = run_retention(
+            &ctx.state.storage,
+            &ctx.state.publish_locks,
+            None,
+            RetentionRun {
+                rules: &rules,
+                dry_run: false,
+                raw_proxies: &proxies(&["up"]),
+            },
+        )
+        .await;
+        assert_eq!(result.planned, 1);
+        assert_eq!(left(&ctx, "raw/").await, ["raw/up/uploaded.zip"]);
+        assert!(ctx.state.storage.stat(&pin).await.is_some());
+    }
+
+    #[test]
+    fn only_a_raw_rule_with_a_name_glob_covers_a_proxied_prefix() {
+        for (rule, covers) in [
+            (rule("raw", Some("up"), Some(1), None), true),
+            (rule("raw", Some("*"), Some(1), None), true),
+            (rule("raw", Some("other"), Some(1), None), false),
+            (rule("raw", None, Some(1), None), false),
+            (rule("*", None, Some(1), None), false),
+            (rule("*", Some("up"), Some(1), None), false),
+        ] {
+            let label = rule_label(&rule);
+            assert_eq!(
+                find_proxied_rule(&[rule], "up").is_some(),
+                covers,
+                "{label}"
+            );
+        }
+        let rules = [
+            rule("raw", None, Some(1), None),
+            rule("raw", Some("*-nightly"), None, Some(1)),
+            rule("raw", Some("tools-*"), None, Some(3)),
+        ];
+        let days = |prefix| find_proxied_rule(&rules, prefix).unwrap().older_than_days;
+        assert_eq!(days("tools-nightly"), Some(1));
+        assert_eq!(days("tools-stable"), Some(3));
+    }
+
     /// Raw: a depth-2 prefix is the version unit — the whole CALVER-style
     /// directory ages out together; root-level files are never collected.
     #[tokio::test]
@@ -4125,7 +4330,7 @@ mod format_retention_tests {
             ctx.state.storage.put(k, b"data").await.unwrap();
         }
 
-        let groups = collect_raw_versions(&ctx.state.storage, &BTreeMap::new())
+        let groups = collect_raw_versions(&ctx.state.storage, &BTreeMap::new(), &[])
             .await
             .unwrap();
         let stream = groups.iter().find(|(g, _)| g == "raw:stream").unwrap();
