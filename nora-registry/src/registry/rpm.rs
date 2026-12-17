@@ -1172,6 +1172,7 @@ async fn check_exists(
             Some(ProxiedRequest::PinnedIndex(digest)) => {
                 return repo_pin::head_kept(
                     &state.storage,
+                    "rpm",
                     &Repomd(&repo),
                     &digest,
                     content_type(REPOMD),
