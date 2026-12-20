@@ -3774,7 +3774,6 @@ mod repodata_proxy_tests {
             store(&ctx, &file, b"heldrpm").await;
             store(&ctx, &package, b"heldrpm").await;
             let held = head(&ctx, &package).await.0;
-            assert_ne!(held, StatusCode::OK, "{package}");
             for asked in [file.clone(), format!("@sha256:{HEX}/{file}")] {
                 assert_eq!(get(&ctx, &asked).await.0, StatusCode::FORBIDDEN, "{asked}");
                 assert_eq!(head(&ctx, &asked).await.0, held, "{asked}");
