@@ -216,14 +216,13 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use axum::body::Bytes;
     use axum::http::{Method, StatusCode};
 
     use super::super::{hosted, run_retention, RetentionResult};
     use super::*;
     use crate::test_helpers::{
-        body_bytes, create_test_context, create_test_context_in_memory,
-        create_test_context_with_storage, outage_storage, send, TestContext,
+        create_test_context, create_test_context_in_memory, create_test_context_with_storage,
+        outage_storage, send, TestContext,
     };
 
     const REPO: &str = "ci-run-42-el10";
@@ -300,10 +299,11 @@ mod tests {
             assert!(!self.keys(ctx, repo).await.is_empty(), "{self:?}");
         }
 
-        async fn read_index(self, ctx: &TestContext, repo: &str) -> Bytes {
+        async fn read_index(self, ctx: &TestContext, repo: &str) -> String {
             let resp = send(&ctx.app, Method::GET, &self.uri(repo, self.index()), "").await;
             assert_eq!(resp.status(), StatusCode::OK, "{self:?}");
-            body_bytes(resp).await
+            let pin = resp.headers().get("content-location").unwrap();
+            pin.to_str().unwrap().to_string()
         }
 
         async fn keys(self, ctx: &TestContext, repo: &str) -> Vec<String> {
@@ -348,12 +348,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_repository_whose_last_package_goes_is_removed() {
+    async fn a_repository_whose_last_package_goes_is_removed_with_its_pinned_indexes() {
         for layout in LAYOUTS {
             let ctx = create_test_context();
             layout.upload(&ctx, REPO, "1.0").await;
+            let first_pin = layout.read_index(&ctx, REPO).await;
             layout.upload(&ctx, REPO, "2.0").await;
-            layout.read_index(&ctx, REPO).await;
+            let second_pin = layout.read_index(&ctx, REPO).await;
+            assert_ne!(first_pin, second_pin, "{layout:?}");
+            assert_eq!(status(&ctx, &first_pin).await, StatusCode::OK, "{layout:?}");
 
             let result = retain(&ctx, hosted(&[layout.rule(Some(0))], false)).await;
 
@@ -361,12 +364,13 @@ mod tests {
             assert_eq!(result.empty_repositories, [layout.name(REPO)]);
             assert!(result.deleted_keys > 4, "{layout:?}");
             assert_eq!(layout.keys(&ctx, REPO).await, [""; 0], "{layout:?}");
-            let index = layout.uri(REPO, layout.index());
-            assert_eq!(
-                status(&ctx, &index).await,
-                StatusCode::NOT_FOUND,
-                "{layout:?}"
-            );
+            for gone in [layout.uri(REPO, layout.index()), first_pin, second_pin] {
+                assert_eq!(
+                    status(&ctx, &gone).await,
+                    StatusCode::NOT_FOUND,
+                    "{layout:?} {gone}"
+                );
+            }
         }
     }
 
@@ -375,6 +379,7 @@ mod tests {
         for layout in LAYOUTS {
             let ctx = create_test_context();
             layout.upload(&ctx, REPO, "1.0").await;
+            let pin = layout.read_index(&ctx, REPO).await;
 
             let rules = [rule(layout.registry(), None, Some(0), false)];
             let result = retain(&ctx, hosted(&rules, false)).await;
@@ -382,7 +387,7 @@ mod tests {
             assert_eq!(result.planned, 1, "{layout:?}");
             assert_eq!(result.empty_repositories, [""; 0]);
             assert_eq!(result.summary(), "1 versions");
-            assert_ne!(layout.keys(&ctx, REPO).await, [""; 0], "{layout:?}");
+            assert_eq!(status(&ctx, &pin).await, StatusCode::OK, "{layout:?}");
         }
     }
 
@@ -487,7 +492,8 @@ mod tests {
 
             layout.upload(&ctx, REPO, "1.0").await;
 
-            layout.read_index(&ctx, REPO).await;
+            let pin = layout.read_index(&ctx, REPO).await;
+            assert_eq!(status(&ctx, &pin).await, StatusCode::OK, "{layout:?}");
             let package = layout.uri(REPO, &layout.package("1.0"));
             assert_eq!(status(&ctx, &package).await, StatusCode::OK, "{layout:?}");
         }
