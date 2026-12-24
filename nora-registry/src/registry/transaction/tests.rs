@@ -654,6 +654,8 @@ on_each_registry! {
     a_copy_with_the_id_of_a_copy_of_another_source_is_409_and_changes_nothing,
     a_copy_of_a_package_name_that_an_object_store_encodes_is_published,
     a_copy_writes_one_audit_entry,
+    a_copy_completes_a_stopped_commit_of_the_source,
+    a_copy_that_cannot_complete_the_source_or_the_target_is_500_and_stages_nothing,
     a_write_to_the_source_waits_for_the_copy,
     two_copies_in_opposite_directions_both_end,
 }
@@ -1998,6 +2000,70 @@ async fn a_copy_writes_one_audit_entry(kind: Kind) {
     assert_eq!(
         entries,
         [["copy", "myrepo/build-42", "staging: 2 copied, 0 present"]]
+    );
+}
+
+async fn a_copy_completes_a_stopped_commit_of_the_source(kind: Kind) {
+    let repo = Repo::new(kind);
+
+    let source = repo.sibling("staging");
+
+    source.stopped_commit(ID, &["a", "b"]).await;
+
+    source
+        .copy_staged_to_live(&[kind.sidecar("a"), kind.staged("a")])
+        .await;
+
+    let answer = repo.copy_from("staging").await;
+
+    assert_eq!(
+        (
+            answer,
+            [repo.indexed().await, source.indexed().await],
+            source.get("b").await.status(),
+            repo.internal().await
+        ),
+        (
+            copied(2, 0),
+            [(); 2].map(|()| kind.paths(&["a", "b"])),
+            StatusCode::OK,
+            [
+                repo.marker_keys(ID, &["committed", "open", "published"]),
+                source.marker_keys(ID, &["committed", "open"])
+            ]
+            .concat()
+        )
+    );
+}
+
+async fn a_copy_that_cannot_complete_the_source_or_the_target_is_500_and_stages_nothing(
+    kind: Kind,
+) {
+    let dir = tempfile::tempdir().unwrap();
+
+    let (storage, probe) = mutation_probe(dir.path().to_str().unwrap());
+
+    let repo = Repo::on(kind, create_test_context_with_storage(storage));
+
+    let source = repo.source(&["a"]).await;
+
+    probe.forget_mutations().await;
+
+    let mut answers = Vec::new();
+
+    for unlisted in [&source, &repo] {
+        let transactions = format!("{PREFIX}{}/{}/", kind.registry(), unlisted.name);
+
+        probe.fail_listings_of(&transactions).await;
+
+        answers.push(repo.copy_from("staging").await.0);
+
+        probe.heal().await;
+    }
+
+    assert_eq!(
+        (answers, probe.mutations().await),
+        (vec![StatusCode::INTERNAL_SERVER_ERROR; 2], Vec::new())
     );
 }
 

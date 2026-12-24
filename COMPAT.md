@@ -576,6 +576,8 @@ curl -f -u user:pass -X POST -H 'X-Nora-Copy-Source: staging' -H 'X-Nora-Transac
   each copy.
 - A write to the source waits until the copy ends, so `release` gets exactly the packages that the
   source has during the call. The first read of a new index of the source waits too.
+- When the server stopped during a commit of the source, the copy completes that commit and rebuilds
+  the index of the source first.
 - A package that the metadata of the source names, but that is missing or has other bytes, makes the
   call `409`, for example after a change by hand in the storage. `release` is not changed. The
   transaction stays open, and a repeated call reads the source again.

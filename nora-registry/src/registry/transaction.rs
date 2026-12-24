@@ -518,6 +518,12 @@ impl<'a> Transaction<'a> {
             }
         }
 
+        if !stopped_commits::<R>(self.storage, source).await?.is_empty() {
+            R::rebuild_index(self.storage, state.signer.as_deref(), source).await?;
+
+            state.repo_index.invalidate(R::REGISTRY.as_str());
+        }
+
         let records = source_records::<R>(self.storage, source).await?;
 
         if records.is_empty() {
@@ -828,10 +834,10 @@ fn expired() -> Response {
     (StatusCode::GONE, "Transaction is expired").into_response()
 }
 
-pub(crate) async fn complete_committed<R: HostedRegistry>(
-    storage: &Storage,
+async fn stopped_commits<'a, R: HostedRegistry>(
+    storage: &'a Storage,
     repo: &str,
-) -> Result<(), String> {
+) -> Result<Vec<(Transaction<'a>, Vec<String>)>, String> {
     let root = repo_root::<R>(repo);
 
     let keys = internal_keys(storage, &root).await?;
@@ -857,7 +863,14 @@ pub(crate) async fn complete_committed<R: HostedRegistry>(
         }
     }
 
-    for (transaction, paths) in committed.into_values() {
+    Ok(committed.into_values().collect())
+}
+
+pub(crate) async fn complete_committed<R: HostedRegistry>(
+    storage: &Storage,
+    repo: &str,
+) -> Result<(), String> {
+    for (transaction, paths) in stopped_commits::<R>(storage, repo).await? {
         transaction.move_to_repository::<R>(repo, paths).await?;
     }
 
