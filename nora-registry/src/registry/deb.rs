@@ -28,15 +28,19 @@ use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::config::registry::RepoProxyEntry;
-use crate::config::UpstreamAuth;
+use crate::config::{Config, UpstreamAuth};
 use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
+use crate::registry::transaction::{self, HostedRegistry, StagedPackage, TransactionId};
 use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
+use crate::registry_type::RegistryType;
+use crate::signing::RepoSigner;
+use crate::storage::Storage;
 use crate::validation::validate_storage_key;
 use crate::AppState;
 use axum::{
     body::Bytes,
     extract::{Path, Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
     Extension, Router,
@@ -61,6 +65,41 @@ pub fn routes() -> Router<AppState> {
                 .delete(delete_package)
                 .fallback(|| async { method_not_allowed("GET, HEAD, PUT, DELETE") }),
         )
+        .merge(transaction::routes::<Deb>())
+}
+
+pub(super) struct Deb;
+
+impl HostedRegistry for Deb {
+    const REGISTRY: RegistryType = RegistryType::Deb;
+
+    fn enabled(config: &Config) -> bool {
+        config.deb.enabled
+    }
+
+    fn proxies(config: &Config) -> &BTreeMap<String, RepoProxyEntry> {
+        &config.deb.proxies
+    }
+
+    fn package_key(repo: &str, path: &str) -> String {
+        package_key(repo, path)
+    }
+
+    fn sidecar_key(repo: &str, path: &str) -> String {
+        sidecar_key(repo, path)
+    }
+
+    fn publish_lock_key(repo: &str) -> String {
+        repo_publish_lock_key(repo)
+    }
+
+    async fn rebuild_index(
+        storage: &Storage,
+        signer: Option<&RepoSigner>,
+        repo: &str,
+    ) -> Result<(), String> {
+        regenerate_indexes(storage, signer, repo).await
+    }
 }
 
 /// Sidecar prefix inside a repo. Rejected as an upload path component, so it
@@ -527,6 +566,8 @@ pub(crate) async fn regenerate_indexes(
     signer: Option<&crate::signing::RepoSigner>,
     repo: &str,
 ) -> Result<(), String> {
+    transaction::complete_committed::<Deb>(storage, repo).await?;
+
     let meta_prefix = format!("deb/{repo}/{META_DIR}/");
     let mut pkgs: Vec<PkgRecord> = super::read_json_sidecars(storage, &meta_prefix).await?;
     // Deterministic output: same package set → byte-identical indexes
@@ -717,6 +758,7 @@ async fn listed_copy(storage: &crate::Storage, key: &str, sha256: &Sha256Hex) ->
 
 async fn upload(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((repo, path)): Path<(String, String)>,
     Query(query): Query<PublishQuery>,
     Extension(authority): Extension<NamespaceAuthority>,
@@ -740,6 +782,10 @@ async fn upload(
     if enforce_namespace_scope(&authority, &repo).is_err() {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let transaction = match TransactionId::from_headers(&headers) {
+        Ok(transaction) => transaction,
+        Err(refusal) => return refusal.into_response(),
+    };
     if body.len() as u64 > state.config.deb.max_file_size {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -770,6 +816,26 @@ async fn upload(
         return StatusCode::BAD_REQUEST.into_response();
     }
 
+    let nva = format!("{}_{}_{}", record.package, record.version, record.arch);
+
+    if let Some(id) = &transaction {
+        let package = StagedPackage {
+            path: &path,
+            name: &nva,
+            body: &body,
+            sidecar: &sidecar,
+        };
+
+        return transaction::stage::<Deb>(
+            &state,
+            &repo,
+            id,
+            package,
+            crate::auth::audit_actor(&user),
+        )
+        .await;
+    }
+
     // Serialize publishes/deletes per repo: the index rebuild is a
     // list-read-generate-write cycle over the whole repo (same TOCTOU
     // rationale as the maven-metadata.xml lock).
@@ -797,7 +863,6 @@ async fn upload(
             .into_response();
     }
 
-    let nva = format!("{}_{}_{}", record.package, record.version, record.arch);
     state.metrics.record_upload("deb");
     state.audit.log(AuditEntry::new(
         "push",
@@ -1314,6 +1379,7 @@ async fn download(
 
 async fn check_exists(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((repo, path)): Path<(String, String)>,
 ) -> Response {
     if !state.config.deb.enabled {
@@ -1371,7 +1437,16 @@ async fn check_exists(
     if validate_storage_key(&key).is_err() || path.starts_with(META_DIR) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let stored = state.storage.stat(&key).await;
+    let transaction = match TransactionId::from_headers(&headers) {
+        Ok(transaction) => transaction,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let stored = match (state.storage.stat(&key).await, &transaction) {
+        (None, Some(id)) => {
+            transaction::staged_package::<Deb>(&state.storage, &repo, id, path).await
+        }
+        (stored, _) => stored,
+    };
     head_response(stored.map(|meta| meta.size), content_type(path))
 }
 
@@ -1500,6 +1575,11 @@ async fn reindex(
 
     let lock = state.publish_lock(&repo_publish_lock_key(&repo));
     let _guard = lock.lock().await;
+
+    if let Err(e) = transaction::complete_committed::<Deb>(&state.storage, &repo).await {
+        tracing::error!(error = %e, repo = %repo, "deb reindex: committed transaction not completed");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
 
     let prefix = format!("deb/{repo}/");
     let keys = match super::keys_as_read(&state.storage, &prefix).await {
@@ -2159,6 +2239,7 @@ mod integration_tests {
 
         let resp = super::upload(
             axum::extract::State(ctx.state.clone()),
+            axum::http::HeaderMap::new(),
             axum::extract::Path(("otherrepo".to_string(), "x.deb".to_string())),
             axum::extract::Query(super::PublishQuery::default()),
             axum::Extension(scoped(ScopeEnforcement::Enforce)),
@@ -2171,6 +2252,7 @@ mod integration_tests {
 
         let resp = super::upload(
             axum::extract::State(ctx.state.clone()),
+            axum::http::HeaderMap::new(),
             axum::extract::Path(("myrepo".to_string(), "x.deb".to_string())),
             axum::extract::Query(super::PublishQuery::default()),
             axum::Extension(scoped(ScopeEnforcement::Enforce)),

@@ -20,15 +20,19 @@ use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::config::registry::RepoProxyEntry;
-use crate::config::UpstreamAuth;
+use crate::config::{Config, UpstreamAuth};
 use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
+use crate::registry::transaction::{self, HostedRegistry, StagedPackage, TransactionId};
 use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
+use crate::registry_type::RegistryType;
+use crate::signing::RepoSigner;
+use crate::storage::Storage;
 use crate::validation::validate_storage_key;
 use crate::AppState;
 use axum::{
     body::Bytes,
     extract::{Path, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
     Extension, Router,
@@ -37,6 +41,7 @@ use flate2::write::GzEncoder;
 use rpm::PackageMetadata;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
+use std::collections::BTreeMap;
 use std::io::Write;
 
 /// Dashboard index: group stored .rpm files by repository name.
@@ -53,6 +58,41 @@ pub fn routes() -> Router<AppState> {
                 .delete(delete_package)
                 .fallback(|| async { method_not_allowed("GET, HEAD, PUT, DELETE") }),
         )
+        .merge(transaction::routes::<Rpm>())
+}
+
+pub(super) struct Rpm;
+
+impl HostedRegistry for Rpm {
+    const REGISTRY: RegistryType = RegistryType::Rpm;
+
+    fn enabled(config: &Config) -> bool {
+        config.rpm.enabled
+    }
+
+    fn proxies(config: &Config) -> &BTreeMap<String, RepoProxyEntry> {
+        &config.rpm.proxies
+    }
+
+    fn package_key(repo: &str, path: &str) -> String {
+        package_key(repo, path)
+    }
+
+    fn sidecar_key(repo: &str, path: &str) -> String {
+        sidecar_key(repo, path)
+    }
+
+    fn publish_lock_key(repo: &str) -> String {
+        repo_publish_lock_key(repo)
+    }
+
+    async fn rebuild_index(
+        storage: &Storage,
+        signer: Option<&RepoSigner>,
+        repo: &str,
+    ) -> Result<(), String> {
+        regenerate_repodata(storage, signer, repo).await
+    }
 }
 
 /// Sidecar prefix inside a repo. Not a valid RPM path component for clients
@@ -669,6 +709,8 @@ pub(crate) async fn regenerate_repodata(
     signer: Option<&crate::signing::RepoSigner>,
     repo: &str,
 ) -> Result<(), String> {
+    transaction::complete_committed::<Rpm>(storage, repo).await?;
+
     let meta_prefix = format!("rpm/{repo}/{META_DIR}/");
     let mut pkgs: Vec<PkgRecord> = super::read_json_sidecars(storage, &meta_prefix).await?;
     // Deterministic output: same package set → byte-identical repodata.
@@ -783,6 +825,7 @@ async fn kept_repodata(storage: &crate::Storage, repo: &str) -> Result<Vec<Strin
 
 async fn upload(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((repo, path)): Path<(String, String)>,
     Extension(authority): Extension<NamespaceAuthority>,
     user: Option<Extension<crate::auth::AuthenticatedUser>>,
@@ -801,6 +844,10 @@ async fn upload(
     if enforce_namespace_scope(&authority, &repo).is_err() {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let transaction = match TransactionId::from_headers(&headers) {
+        Ok(transaction) => transaction,
+        Err(refusal) => return refusal.into_response(),
+    };
     if body.len() as u64 > state.config.rpm.max_file_size {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -851,6 +898,29 @@ async fn upload(
         return StatusCode::BAD_REQUEST.into_response();
     }
 
+    let nevra = format!(
+        "{}-{}-{}.{}",
+        record.name, record.version, record.release, record.arch
+    );
+
+    if let Some(id) = &transaction {
+        let package = StagedPackage {
+            path: &path,
+            name: &nevra,
+            body: &body,
+            sidecar: &sidecar,
+        };
+
+        return transaction::stage::<Rpm>(
+            &state,
+            &repo,
+            id,
+            package,
+            crate::auth::audit_actor(&user),
+        )
+        .await;
+    }
+
     // Serialize publishes/deletes per repo: the repodata rebuild is a
     // list-read-generate-write cycle over the whole repo (same TOCTOU
     // rationale as the maven-metadata.xml lock).
@@ -878,10 +948,6 @@ async fn upload(
             .into_response();
     }
 
-    let nevra = format!(
-        "{}-{}-{}.{}",
-        record.name, record.version, record.release, record.arch
-    );
     state.metrics.record_upload("rpm");
     state.audit.log(AuditEntry::new(
         "push",
@@ -1239,6 +1305,7 @@ async fn download(
 
 async fn check_exists(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((repo, path)): Path<(String, String)>,
 ) -> Response {
     if !state.config.rpm.enabled {
@@ -1295,7 +1362,16 @@ async fn check_exists(
     if validate_storage_key(&key).is_err() || path.starts_with(META_DIR) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let stored = state.storage.stat(&key).await;
+    let transaction = match TransactionId::from_headers(&headers) {
+        Ok(transaction) => transaction,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let stored = match (state.storage.stat(&key).await, &transaction) {
+        (None, Some(id)) => {
+            transaction::staged_package::<Rpm>(&state.storage, &repo, id, path).await
+        }
+        (stored, _) => stored,
+    };
     head_response(stored.map(|meta| meta.size), content_type(path))
 }
 
@@ -1385,6 +1461,11 @@ async fn reindex(
 
     let lock = state.publish_lock(&repo_publish_lock_key(&repo));
     let _guard = lock.lock().await;
+
+    if let Err(e) = transaction::complete_committed::<Rpm>(&state.storage, &repo).await {
+        tracing::error!(error = %e, repo = %repo, "rpm reindex: committed transaction not completed");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
 
     let prefix = format!("rpm/{repo}/");
     let keys = match super::keys_as_read(&state.storage, &prefix).await {
@@ -1681,6 +1762,13 @@ mod tests {
             assert_eq!(bad, None, "illegal char {bad:?} in generated XML");
             assert!(xml.contains("xy"), "escaped fields must keep legal chars");
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_fixtures {
+    pub(crate) fn build_rpm(name: &str, version: &str) -> Vec<u8> {
+        super::integration_tests::build_test_rpm(name, version)
     }
 }
 
@@ -2082,6 +2170,7 @@ mod integration_tests {
         // Out of scope -> 403, nothing written.
         let resp = super::upload(
             axum::extract::State(ctx.state.clone()),
+            axum::http::HeaderMap::new(),
             axum::extract::Path(("otherrepo".to_string(), "x.rpm".to_string())),
             axum::Extension(scoped(ScopeEnforcement::Enforce)),
             None,
@@ -2094,6 +2183,7 @@ mod integration_tests {
         // In scope -> created.
         let resp = super::upload(
             axum::extract::State(ctx.state.clone()),
+            axum::http::HeaderMap::new(),
             axum::extract::Path(("myrepo".to_string(), "x.rpm".to_string())),
             axum::Extension(scoped(ScopeEnforcement::Enforce)),
             None,

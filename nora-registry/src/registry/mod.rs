@@ -25,6 +25,7 @@ pub(crate) mod repo_pin;
 pub(crate) mod rpm;
 mod spool;
 pub(crate) mod terraform;
+pub(crate) mod transaction;
 
 // Cross-registry regression suite for namespace isolation on metadata paths (#732).
 #[cfg(test)]
@@ -38,6 +39,7 @@ pub(crate) const INTERNAL_PREFIXES: &[&str] = &[
     npm::FIRST_SEEN_PREFIX,
     raw::PIN_RECORD_PREFIX,
     raw::VALIDATORS_PREFIX,
+    transaction::PREFIX,
 ];
 
 pub use ansible::routes as ansible_routes;

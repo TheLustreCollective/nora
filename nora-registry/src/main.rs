@@ -4297,6 +4297,8 @@ async fn run_server(
 /// Cadence of the maintenance loop.
 const MAINTENANCE_PERIOD: std::time::Duration = std::time::Duration::from_secs(30);
 
+const TRANSACTION_TICKS: u64 = 60 * 60 / MAINTENANCE_PERIOD.as_secs();
+
 /// The supervisor of the server's long-lived tasks, and the maintenance loop's heartbeat it
 /// reads: stalled after `server.maintenance_stall_secs` without a completed tick.
 /// The server and the test router both get them here: the process's one
@@ -4336,6 +4338,7 @@ struct MaintenanceWork {
     token_flush: supervise::Detached,
     /// The store's size and the per-registry gauges: a whole listing, as long as it takes.
     storage_size: supervise::Detached,
+    package_transactions: supervise::Detached,
 }
 
 impl MaintenanceWork {
@@ -4343,6 +4346,7 @@ impl MaintenanceWork {
         Self {
             token_flush: tasks.detached("token_flush"),
             storage_size: tasks.detached("storage_size"),
+            package_transactions: tasks.detached("package_transactions"),
         }
     }
 }
@@ -4441,6 +4445,13 @@ async fn maintenance_tick(state: &AppState, tick_count: u64, work: &MaintenanceW
             refresh_artifact_gauges(&repo_index, &storage, &enabled).await;
         });
         metrics::UPTIME_SECONDS.set(state.start_time.elapsed().as_secs() as i64);
+    }
+
+    if tick_count % TRANSACTION_TICKS == 1 {
+        let state = state.clone();
+        work.package_transactions.start(async move {
+            registry::transaction::maintain(&state, datetime::now_unix()).await;
+        });
     }
 
     // Every tick, the boot tick included so readiness is known before the first probe:
@@ -5404,6 +5415,31 @@ mod maintenance_storage_tests {
         let ok = ready_becomes(&ctx.app, StatusCode::OK, 150).await;
         assert_eq!(ok, StatusCode::OK, "the disk answers again");
         assert_eq!(ctx.state.tasks.failing(), None);
+    }
+
+    #[tokio::test]
+    async fn the_first_tick_maintains_the_package_transactions() {
+        let ctx = crate::test_helpers::create_test_context();
+        let state = format!(
+            "{}rpm/myrepo/build-42/expired.json",
+            crate::registry::transaction::PREFIX
+        );
+        let storage = &ctx.state.storage;
+        storage
+            .put(&state, br#"{"state":"expired","at":0}"#)
+            .await
+            .unwrap();
+        let work = super::MaintenanceWork::new(&ctx.state.tasks);
+
+        super::maintenance_tick(&ctx.state, 1, &work).await;
+
+        for _ in 0..50 {
+            if storage.stat(&state).await.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(storage.stat(&state).await.is_none());
     }
 
     /// A tick cut while the token `last_used` flush runs (its deadline can fall at any await)
