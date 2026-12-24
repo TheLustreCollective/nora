@@ -582,6 +582,7 @@ on_each_registry! {
     a_copy_that_stopped_after_its_marker_is_completed,
     a_copy_of_a_package_that_left_the_source_changes_nothing,
     a_copy_of_a_package_that_changes_in_the_source_changes_nothing,
+    a_repeated_copy_reads_a_changed_source_again,
     a_copy_of_an_unknown_or_an_empty_source_is_404_and_makes_no_state,
     a_copy_with_a_bad_source_or_a_bad_id_is_400,
     a_copy_from_or_to_a_proxied_repository_is_409,
@@ -1637,7 +1638,7 @@ async fn a_copy_of_a_package_that_left_the_source_changes_nothing(kind: Kind) {
 
     assert_eq!(
         (status, repo.stored().await),
-        (StatusCode::INTERNAL_SERVER_ERROR, Vec::new())
+        (StatusCode::CONFLICT, Vec::new())
     );
 }
 
@@ -1658,7 +1659,44 @@ async fn a_copy_of_a_package_that_changes_in_the_source_changes_nothing(kind: Ki
 
     assert_eq!(
         (status, repo.stored().await),
-        (StatusCode::INTERNAL_SERVER_ERROR, Vec::new())
+        (StatusCode::CONFLICT, Vec::new())
+    );
+}
+
+async fn a_repeated_copy_reads_a_changed_source_again(kind: Kind) {
+    let repo = Repo::new(kind);
+
+    let source = repo.source(&["a", "b"]).await;
+
+    let changed = kind.body("a", "2.0");
+
+    source
+        .ctx
+        .state
+        .storage
+        .put(&source.live_key(&kind.path("a")), &changed)
+        .await
+        .unwrap();
+
+    let (first, _) = repo.copy_from("staging").await;
+
+    source.upload_body("a", &changed).await;
+
+    let second = repo.copy_from("staging").await;
+
+    assert_eq!(
+        (
+            first,
+            second,
+            repo.indexed().await,
+            body_bytes(repo.get("a").await).await == changed
+        ),
+        (
+            StatusCode::CONFLICT,
+            copied(2, 0),
+            kind.paths(&["a", "b"]),
+            true
+        )
     );
 }
 

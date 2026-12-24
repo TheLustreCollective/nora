@@ -140,6 +140,17 @@ impl IntoResponse for Refusal {
     }
 }
 
+enum CopyFailure {
+    SourceChanged,
+    Storage(String),
+}
+
+impl From<String> for CopyFailure {
+    fn from(error: String) -> Self {
+        Self::Storage(error)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Copied {
     source: String,
@@ -254,6 +265,30 @@ async fn live_keys<R: HostedRegistry>(
         .map_err(|e| format!("list {prefix}: {}", e.operator_detail()))?;
 
     Ok(keys.into_iter().collect())
+}
+
+async fn source_records<R: HostedRegistry>(
+    storage: &Storage,
+    source: &str,
+) -> Result<Vec<R::Record>, CopyFailure> {
+    let prefix = R::sidecar_prefix(source);
+
+    let keys = keys_as_read(storage, &prefix)
+        .await
+        .map_err(|e| format!("list {prefix}: {}", e.operator_detail()))?;
+
+    futures::stream::iter(keys.into_iter().filter(|key| key.ends_with(".json")))
+        .map(|key| async move {
+            match storage.get(&key).await {
+                Ok(data) => serde_json::from_slice(&data)
+                    .map_err(|e| CopyFailure::Storage(format!("parse {key}: {e}"))),
+                Err(StorageError::NotFound) => Err(CopyFailure::SourceChanged),
+                Err(e) => Err(CopyFailure::Storage(format!("read {key}: {e}"))),
+            }
+        })
+        .buffer_unordered(SIDECAR_READ_CONCURRENCY)
+        .try_collect()
+        .await
 }
 
 impl<'a> Transaction<'a> {
@@ -425,7 +460,7 @@ impl<'a> Transaction<'a> {
         repo: &str,
         source: &str,
         audit: AuditEntry,
-    ) -> Result<Response, String> {
+    ) -> Result<Response, CopyFailure> {
         match self.state().await? {
             None | Some(TransactionState::Open) => {}
             Some(TransactionState::Expired { .. }) => return Ok(expired()),
@@ -440,13 +475,12 @@ impl<'a> Transaction<'a> {
                         "Transaction is a copy of another repository",
                     )
                         .into_response()),
-                    Some(_) => self.commit::<R>(state, repo, audit).await,
+                    Some(_) => Ok(self.commit::<R>(state, repo, audit).await?),
                 };
             }
         }
 
-        let records: Vec<R::Record> =
-            read_json_sidecars(self.storage, &R::sidecar_prefix(source)).await?;
+        let records = source_records::<R>(self.storage, source).await?;
 
         if records.is_empty() {
             return Ok((StatusCode::NOT_FOUND, "No such repository").into_response());
@@ -506,7 +540,7 @@ impl<'a> Transaction<'a> {
             }),
         };
 
-        self.commit_open::<R>(state, repo, outcome, audit).await
+        Ok(self.commit_open::<R>(state, repo, outcome, audit).await?)
     }
 
     async fn stage_copy<R: HostedRegistry>(
@@ -514,7 +548,7 @@ impl<'a> Transaction<'a> {
         source: &str,
         record: R::Record,
         now: u64,
-    ) -> Result<(), String> {
+    ) -> Result<(), CopyFailure> {
         let path = record.path().to_string();
 
         let sha256 = record.sha256().to_string();
@@ -532,12 +566,16 @@ impl<'a> Transaction<'a> {
             return Ok(());
         }
 
-        copy(self.storage, &R::package_key(source, &path), &staged).await?;
+        let package = R::package_key(source, &path);
+
+        match self.storage.copy(&package, &staged, None).await {
+            Ok(()) => {}
+            Err(StorageError::NotFound) => return Err(CopyFailure::SourceChanged),
+            Err(e) => return Err(format!("copy {package} to {staged}: {e}").into()),
+        }
 
         match self.storage.pin(&staged).await {
-            Some(copied) if copied != sha256 => {
-                Err(format!("{path} changed in {source} during the copy"))
-            }
+            Some(copied) if copied != sha256 => Err(CopyFailure::SourceChanged),
             Some(_) | None => Ok(()),
         }
     }
@@ -700,6 +738,14 @@ fn not_open() -> Response {
 
 fn committed() -> Response {
     (StatusCode::GONE, "Transaction is committed").into_response()
+}
+
+fn source_changed() -> Response {
+    (
+        StatusCode::CONFLICT,
+        "The source repository changed during the copy. Repeat the call to read it again",
+    )
+        .into_response()
 }
 
 fn expired() -> Response {
@@ -902,7 +948,11 @@ async fn copy_repository<R: HostedRegistry>(
         .copy_repository::<R>(&state, &repo, source, audit)
         .await;
 
-    Ok(answer::<R>(&repo, copied))
+    Ok(match copied {
+        Err(CopyFailure::SourceChanged) => source_changed(),
+        Err(CopyFailure::Storage(error)) => answer::<R>(&repo, Err(error)),
+        Ok(response) => response,
+    })
 }
 
 fn copy_source<'a, R: HostedRegistry>(

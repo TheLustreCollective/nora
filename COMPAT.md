@@ -568,8 +568,8 @@ curl -f -u user:pass -X POST -H 'X-Nora-Copy-Source: staging' -H 'X-Nora-Transac
 - A repeated call with the same id completes a copy that stopped. After the commit it gets the same
   answer and copies nothing, also when the source has changed or is gone: use a new id for each copy.
   The id of a committed copy with another source is `409`.
-- A package that leaves the source or changes in it during the copy makes the call `500`, and
-  `release` is not changed. A repeated call reads the source again.
+- A package that leaves the source or changes in it during the copy makes the call `409`, and
+  `release` is not changed. The transaction stays open, and a repeated call reads the source again.
 - A source with no packages is `404`, and a source that is the target is `400`. An id that is
   expired, or that a commit of uploads used, is `410`. A source or a target in `[rpm.proxies]` or
   `[deb.proxies]` is `409`.
