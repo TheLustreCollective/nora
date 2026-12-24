@@ -1198,7 +1198,7 @@ pub async fn rpm_pinned_download() {}
         (status = 201, description = "Package stored and repodata regenerated, or stored in the transaction"),
         (status = 400, description = "Invalid path (a first segment of @sha256: or - too) or not a valid RPM", body = ErrorResponse),
         (status = 404, description = "With X-Nora-Transaction: the transaction is not open"),
-        (status = 409, description = "The repository is proxied. With X-Nora-Transaction: the path is already published"),
+        (status = 409, description = "The repository is proxied. With X-Nora-Transaction: the path is already published, or the transaction is open for a copy"),
         (status = 410, description = "With X-Nora-Transaction: the transaction is committed or expired"),
         (status = 413, description = "File exceeds rpm.max_file_size"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
@@ -1287,7 +1287,7 @@ pub async fn rpm_reindex() {}
         (status = 200, description = "The transaction is open. Also the answer for a committed id, which stays committed"),
         (status = 400, description = "Invalid repository name or transaction id"),
         (status = 403, description = "The token has no access to this repository"),
-        (status = 409, description = "The repository is proxied"),
+        (status = 409, description = "The transaction is open for a copy, or the repository is proxied"),
         (status = 410, description = "The transaction is expired"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
@@ -1308,7 +1308,7 @@ pub async fn rpm_transaction_open() {}
         (status = 400, description = "Invalid repository name or transaction id"),
         (status = 403, description = "The token has no access to this repository"),
         (status = 404, description = "The transaction is not open"),
-        (status = 409, description = "The repository is proxied"),
+        (status = 409, description = "The transaction is open for a copy, or the repository is proxied"),
         (status = 410, description = "The transaction is expired"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
@@ -1349,7 +1349,7 @@ pub async fn rpm_transaction_abort() {}
         (status = 400, description = "Invalid repository name or transaction id, or the source is not another repository"),
         (status = 403, description = "The token has no access to this repository"),
         (status = 404, description = "The source repository has no packages"),
-        (status = 409, description = "The repository has a package with the same path and other bytes, the id is of a committed copy of another source, the source changed during the copy (repeat the call), or one of the repositories is proxied"),
+        (status = 409, description = "The repository has a package with the same path and other bytes, the id is open for uploads or is of a copy of another source, the source changed during the copy (repeat the call), or one of the repositories is proxied"),
         (status = 410, description = "The transaction is expired, or it was committed with uploads"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
@@ -1449,7 +1449,7 @@ pub async fn deb_pinned_download() {}
         (status = 201, description = "Package stored and indexes regenerated, or stored in the transaction"),
         (status = 400, description = "Invalid path (a first segment of @sha256: or - too), placement, or not a valid deb", body = ErrorResponse),
         (status = 404, description = "With X-Nora-Transaction: the transaction is not open"),
-        (status = 409, description = "The repository is proxied. With X-Nora-Transaction: the path is already published"),
+        (status = 409, description = "The repository is proxied. With X-Nora-Transaction: the path is already published, or the transaction is open for a copy"),
         (status = 410, description = "With X-Nora-Transaction: the transaction is committed or expired"),
         (status = 413, description = "File exceeds deb.max_file_size"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
@@ -1540,7 +1540,7 @@ pub async fn deb_reindex() {}
         (status = 200, description = "The transaction is open. Also the answer for a committed id, which stays committed"),
         (status = 400, description = "Invalid repository name or transaction id"),
         (status = 403, description = "The token has no access to this repository"),
-        (status = 409, description = "The repository is proxied"),
+        (status = 409, description = "The transaction is open for a copy, or the repository is proxied"),
         (status = 410, description = "The transaction is expired"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
@@ -1561,7 +1561,7 @@ pub async fn deb_transaction_open() {}
         (status = 400, description = "Invalid repository name or transaction id"),
         (status = 403, description = "The token has no access to this repository"),
         (status = 404, description = "The transaction is not open"),
-        (status = 409, description = "The repository is proxied"),
+        (status = 409, description = "The transaction is open for a copy, or the repository is proxied"),
         (status = 410, description = "The transaction is expired"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
@@ -1602,7 +1602,7 @@ pub async fn deb_transaction_abort() {}
         (status = 400, description = "Invalid repository name or transaction id, or the source is not another repository"),
         (status = 403, description = "The token has no access to this repository"),
         (status = 404, description = "The source repository has no packages"),
-        (status = 409, description = "The repository has a package with the same path and other bytes, the id is of a committed copy of another source, the source changed during the copy (repeat the call), or one of the repositories is proxied"),
+        (status = 409, description = "The repository has a package with the same path and other bytes, the id is open for uploads or is of a copy of another source, the source changed during the copy (repeat the call), or one of the repositories is proxied"),
         (status = 410, description = "The transaction is expired, or it was committed with uploads"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )

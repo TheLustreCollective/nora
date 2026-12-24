@@ -525,7 +525,8 @@ curl -f -u user:pass -X POST "$repo/-/transactions/build-42/commit"
 ```
 
 - The client chooses the id: 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`, with no
-  `.` first and no `..`. An id belongs to one repo.
+  `.` first and no `..`. An id belongs to one repo, and it is for uploads or for one copy (see
+  below).
 - Before the commit, no index and no download has the packages. A `HEAD` of a package path with the
   header `X-Nora-Transaction` is `200` when the package is in that transaction or published.
 - The commit answers `{"packages": 2}`. A repeated commit gets the same answer, so a client can
@@ -565,9 +566,14 @@ curl -f -u user:pass -X POST -H 'X-Nora-Copy-Source: staging' -H 'X-Nora-Transac
   with the same sha256.
 - A package that `release` has at the same path with other bytes makes the call `409`. The
   transaction is removed, and nothing is copied.
-- A repeated call with the same id completes a copy that stopped. After the commit it gets the same
-  answer and copies nothing, also when the source has changed or is gone: use a new id for each copy.
-  The id of a committed copy with another source is `409`.
+- One id is for uploads or for one copy. A copy with an id that is open for uploads, or that is of a
+  copy of another source, is `409`. An open, an upload or a commit with an id that is open for a copy
+  is `409`: only the copy call commits a copy. `DELETE {repo}/-/transactions/{id}` removes a copy that
+  stopped.
+- A repeated call with the same id completes a copy that stopped. It reads the source again and
+  publishes what the source has then, not what left it since the first call. After the commit it gets
+  the same answer and copies nothing, also when the source has changed or is gone: use a new id for
+  each copy.
 - A package that leaves the source or changes in it during the copy makes the call `409`, and
   `release` is not changed. The transaction stays open, and a repeated call reads the source again.
 - A source with no packages is `404`, and a source that is the target is `400`. An id that is

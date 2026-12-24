@@ -10,7 +10,8 @@ use axum::{
 
 use super::{
     abort, commit, copy_repository, maintain, now_unix, open, Copied, HostedRegistry, Outcome,
-    TransactionId, TransactionState, COPY_SOURCE, HEADER, OPEN_SECS, PREFIX, REMEMBERED_SECS,
+    Purpose, TransactionId, TransactionState, COPY_SOURCE, HEADER, OPEN_SECS, PREFIX,
+    REMEMBERED_SECS,
 };
 use crate::{
     audit::AuditMode,
@@ -320,15 +321,33 @@ impl Repo {
     async fn stored(&self) -> Vec<(String, Bytes)> {
         let storage = &self.ctx.state.storage;
 
-        let mut stored = Vec::new();
+        self.bodies(storage.list(&self.live_key("")).await.unwrap())
+            .await
+    }
 
-        for key in storage.list(&self.live_key("")).await.unwrap() {
-            let body = storage.get(&key).await.unwrap();
+    async fn stored_and_staged(&self) -> Vec<(String, Bytes)> {
+        let staged = self.bodies(self.internal().await).await;
 
-            stored.push((key, body));
+        [self.stored().await, staged].concat()
+    }
+
+    async fn bodies(&self, keys: Vec<String>) -> Vec<(String, Bytes)> {
+        let mut bodies = Vec::new();
+
+        for key in keys {
+            let body = self.ctx.state.storage.get(&key).await.unwrap();
+
+            bodies.push((key, body));
         }
 
-        stored
+        bodies
+    }
+
+    async fn stopped_copy(&self, source: &Repo, name: &str) {
+        self.mark(ID, copying(source.name)).await;
+
+        self.stage_by_hand(source, &[self.kind.sidecar(name), self.kind.staged(name)])
+            .await;
     }
 
     async fn get(&self, name: &str) -> Response {
@@ -422,6 +441,12 @@ fn committed(packages: usize) -> TransactionState {
             packages,
             copied: None,
         },
+    }
+}
+
+fn copying(source: &str) -> TransactionState {
+    TransactionState::Open {
+        purpose: Purpose::CopyOf(source.to_string()),
     }
 }
 
@@ -583,6 +608,11 @@ on_each_registry! {
     a_copy_of_a_package_that_left_the_source_changes_nothing,
     a_copy_of_a_package_that_changes_in_the_source_changes_nothing,
     a_repeated_copy_reads_a_changed_source_again,
+    a_repeated_copy_drops_what_left_the_source,
+    a_copy_with_an_id_that_is_open_for_uploads_is_409_and_changes_nothing,
+    a_copy_with_an_id_that_is_open_for_another_source_is_409_and_changes_nothing,
+    an_id_that_is_open_for_a_copy_takes_no_open_upload_or_commit,
+    an_abort_removes_an_open_copy,
     a_copy_of_an_unknown_or_an_empty_source_is_404_and_makes_no_state,
     a_copy_with_a_bad_source_or_a_bad_id_is_400,
     a_copy_from_or_to_a_proxied_repository_is_409,
@@ -1473,11 +1503,16 @@ async fn a_copy_keeps_the_record_of_a_present_package(kind: Kind) {
 async fn a_copy_replaces_other_bytes_that_the_transaction_holds(kind: Kind) {
     let repo = Repo::new(kind);
 
-    repo.open(ID).await;
-
-    repo.stage_body(ID, "a", &kind.body("a", "2.0")).await;
-
     let source = repo.source(&["a"]).await;
+
+    let old = repo.sibling("old");
+
+    old.upload_body("a", &kind.body("a", "2.0")).await;
+
+    repo.mark(ID, copying("staging")).await;
+
+    repo.stage_by_hand(&old, &[kind.sidecar("a"), kind.staged("a")])
+        .await;
 
     repo.copy_from("staging").await;
 
@@ -1548,7 +1583,7 @@ async fn a_copy_that_stopped_between_two_packages_is_completed(kind: Kind) {
 
     let source = repo.source(&["a", "b"]).await;
 
-    repo.open(ID).await;
+    repo.mark(ID, copying("staging")).await;
 
     repo.stage_by_hand(
         &source,
@@ -1571,7 +1606,7 @@ async fn a_repeated_copy_writes_only_what_the_transaction_does_not_hold(kind: Ki
 
     let source = repo.source(&["a", "b"]).await;
 
-    repo.open(ID).await;
+    repo.mark(ID, copying("staging")).await;
 
     repo.stage_by_hand(
         &source,
@@ -1697,6 +1732,99 @@ async fn a_repeated_copy_reads_a_changed_source_again(kind: Kind) {
             kind.paths(&["a", "b"]),
             true
         )
+    );
+}
+
+async fn a_repeated_copy_drops_what_left_the_source(kind: Kind) {
+    let repo = Repo::new(kind);
+
+    let source = repo.source(&["a", "c"]).await;
+
+    repo.stopped_copy(&source, "a").await;
+
+    repo.stage_by_hand(&source, &[kind.sidecar("c")]).await;
+
+    for name in ["a", "c"] {
+        source.call(Method::DELETE, &kind.path(name)).await;
+    }
+
+    source.upload("b").await;
+
+    assert_eq!(
+        (
+            repo.copy_from("staging").await,
+            repo.indexed().await,
+            repo.internal().await
+        ),
+        (
+            copied(1, 0),
+            kind.paths(&["b"]),
+            repo.marker_keys(ID, &["committed", "open", "published"])
+        )
+    );
+}
+
+async fn a_copy_with_an_id_that_is_open_for_uploads_is_409_and_changes_nothing(kind: Kind) {
+    let repo = Repo::new(kind);
+
+    repo.source(&["a"]).await;
+
+    repo.staged(ID, &["b"]).await;
+
+    let before = repo.stored_and_staged().await;
+
+    let (status, _) = repo.copy_from("staging").await;
+
+    assert_eq!(
+        (status, repo.stored_and_staged().await == before),
+        (StatusCode::CONFLICT, true)
+    );
+}
+
+async fn a_copy_with_an_id_that_is_open_for_another_source_is_409_and_changes_nothing(kind: Kind) {
+    let repo = Repo::new(kind);
+
+    repo.sibling("nightly").upload("b").await;
+
+    repo.stopped_copy(&repo.source(&["a"]).await, "a").await;
+
+    let before = repo.stored_and_staged().await;
+
+    let (status, _) = repo.copy_from("nightly").await;
+
+    assert_eq!(
+        (status, repo.stored_and_staged().await == before),
+        (StatusCode::CONFLICT, true)
+    );
+}
+
+async fn an_id_that_is_open_for_a_copy_takes_no_open_upload_or_commit(kind: Kind) {
+    let repo = Repo::new(kind);
+
+    repo.stopped_copy(&repo.source(&["a"]).await, "a").await;
+
+    let before = repo.stored_and_staged().await;
+
+    let answers = [
+        repo.open(ID).await,
+        repo.stage(ID, "b").await,
+        repo.commit(ID).await.0,
+    ];
+
+    assert_eq!(
+        (answers, repo.stored_and_staged().await == before),
+        ([StatusCode::CONFLICT; 3], true)
+    );
+}
+
+async fn an_abort_removes_an_open_copy(kind: Kind) {
+    let repo = Repo::new(kind);
+
+    repo.stopped_copy(&repo.source(&["a"]).await, "a").await;
+
+    assert_eq!(
+        (repo.abort(ID).await, repo.stored_and_staged().await),
+        (StatusCode::NO_CONTENT, Vec::new())
     );
 }
 

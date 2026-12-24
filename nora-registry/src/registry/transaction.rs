@@ -179,9 +179,18 @@ impl IntoResponse for Outcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Purpose {
+    Uploads,
+    CopyOf(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum TransactionState {
-    Open,
+    Open {
+        purpose: Purpose,
+    },
     Committed {
         at: i64,
         #[serde(flatten)]
@@ -202,7 +211,7 @@ impl TransactionState {
 
     fn name(&self) -> &'static str {
         match self {
-            Self::Open => "open",
+            Self::Open { .. } => "open",
             Self::Committed { .. } => "committed",
             Self::Published { .. } => "published",
             Self::Expired { .. } => "expired",
@@ -341,11 +350,20 @@ impl<'a> Transaction<'a> {
 
     async fn open(&self) -> Result<Response, String> {
         Ok(match self.state().await? {
-            None | Some(TransactionState::Open) => {
-                self.mark(TransactionState::Open).await?;
+            None
+            | Some(TransactionState::Open {
+                purpose: Purpose::Uploads,
+            }) => {
+                self.mark(TransactionState::Open {
+                    purpose: Purpose::Uploads,
+                })
+                .await?;
 
                 StatusCode::OK.into_response()
             }
+            Some(TransactionState::Open {
+                purpose: Purpose::CopyOf(_),
+            }) => open_for_a_copy(),
             Some(TransactionState::Committed { .. } | TransactionState::Published { .. }) => {
                 StatusCode::OK.into_response()
             }
@@ -360,7 +378,12 @@ impl<'a> Transaction<'a> {
     ) -> Result<Response, String> {
         match self.state().await? {
             None => return Ok(not_open()),
-            Some(TransactionState::Open) => {}
+            Some(TransactionState::Open {
+                purpose: Purpose::Uploads,
+            }) => {}
+            Some(TransactionState::Open {
+                purpose: Purpose::CopyOf(_),
+            }) => return Ok(open_for_a_copy()),
             Some(TransactionState::Committed { .. } | TransactionState::Published { .. }) => {
                 return Ok(committed());
             }
@@ -375,7 +398,10 @@ impl<'a> Transaction<'a> {
 
         self.put_sidecar_then_package(package).await?;
 
-        self.mark(TransactionState::Open).await?;
+        self.mark(TransactionState::Open {
+            purpose: Purpose::Uploads,
+        })
+        .await?;
 
         Ok(StatusCode::CREATED.into_response())
     }
@@ -416,7 +442,12 @@ impl<'a> Transaction<'a> {
 
                 Ok(outcome.into_response())
             }
-            Some(TransactionState::Open) => {
+            Some(TransactionState::Open {
+                purpose: Purpose::CopyOf(_),
+            }) => Ok(open_for_a_copy()),
+            Some(TransactionState::Open {
+                purpose: Purpose::Uploads,
+            }) => {
                 let outcome = Outcome {
                     packages: self.staged_packages().await?,
                     copied: None,
@@ -462,7 +493,18 @@ impl<'a> Transaction<'a> {
         audit: AuditEntry,
     ) -> Result<Response, CopyFailure> {
         match self.state().await? {
-            None | Some(TransactionState::Open) => {}
+            None => {}
+            Some(TransactionState::Open {
+                purpose: Purpose::CopyOf(open),
+            }) if open == source => {}
+            Some(TransactionState::Open {
+                purpose: Purpose::CopyOf(_),
+            }) => return Ok(copy_of_another_source()),
+            Some(TransactionState::Open {
+                purpose: Purpose::Uploads,
+            }) => {
+                return Ok((StatusCode::CONFLICT, "Transaction is open for uploads").into_response())
+            }
             Some(TransactionState::Expired { .. }) => return Ok(expired()),
             Some(
                 TransactionState::Committed { outcome, .. }
@@ -470,11 +512,7 @@ impl<'a> Transaction<'a> {
             ) => {
                 return match outcome.copied {
                     None => Ok(committed()),
-                    Some(copied) if copied.source != source => Ok((
-                        StatusCode::CONFLICT,
-                        "Transaction is a copy of another repository",
-                    )
-                        .into_response()),
+                    Some(copied) if copied.source != source => Ok(copy_of_another_source()),
                     Some(_) => Ok(self.commit::<R>(state, repo, audit).await?),
                 };
             }
@@ -515,7 +553,22 @@ impl<'a> Transaction<'a> {
                 .into_response());
         }
 
-        self.mark(TransactionState::Open).await?;
+        self.mark(TransactionState::Open {
+            purpose: Purpose::CopyOf(source.to_string()),
+        })
+        .await?;
+
+        let listed = missing
+            .iter()
+            .flat_map(|record| {
+                [
+                    self.sidecar_key(record.path()),
+                    self.package_key(record.path()),
+                ]
+            })
+            .collect();
+
+        self.clear_except(&listed).await?;
 
         let packages = missing.len();
 
@@ -659,8 +712,15 @@ impl<'a> Transaction<'a> {
     }
 
     async fn clear(&self) -> Result<(), String> {
+        self.clear_except(&HashSet::new()).await
+    }
+
+    async fn clear_except(&self, kept: &HashSet<String>) -> Result<(), String> {
         for key in internal_keys(self.storage, &self.root).await? {
-            if key.starts_with(&self.package_key("")) || key.starts_with(&self.sidecar_prefix()) {
+            let staged =
+                key.starts_with(&self.package_key("")) || key.starts_with(&self.sidecar_prefix());
+
+            if staged && !kept.contains(&key) {
                 delete(self.storage, &key).await?;
             }
         }
@@ -696,7 +756,7 @@ impl<'a> Transaction<'a> {
             Some(TransactionState::Committed { .. } | TransactionState::Published { .. }) => {
                 return Ok((StatusCode::CONFLICT, "Transaction is committed").into_response());
             }
-            Some(TransactionState::Open) => {
+            Some(TransactionState::Open { .. }) => {
                 self.expire(now_unix()).await?;
 
                 self.forget().await?;
@@ -714,7 +774,7 @@ impl<'a> Transaction<'a> {
         now: i64,
     ) -> Result<(), String> {
         match self.state().await? {
-            Some(TransactionState::Open) => match self.open_until().await {
+            Some(TransactionState::Open { .. }) => match self.open_until().await {
                 Some(until) if until <= now => self.expire(now).await,
                 Some(_) | None => Ok(()),
             },
@@ -738,6 +798,22 @@ fn not_open() -> Response {
 
 fn committed() -> Response {
     (StatusCode::GONE, "Transaction is committed").into_response()
+}
+
+fn open_for_a_copy() -> Response {
+    (
+        StatusCode::CONFLICT,
+        "Transaction is open for a copy of a repository",
+    )
+        .into_response()
+}
+
+fn copy_of_another_source() -> Response {
+    (
+        StatusCode::CONFLICT,
+        "Transaction is a copy of another repository",
+    )
+        .into_response()
 }
 
 fn source_changed() -> Response {
