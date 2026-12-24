@@ -1016,9 +1016,15 @@ async fn copy_repository<R: HostedRegistry>(
         source,
     );
 
-    let lock = state.publish_lock(&R::publish_lock_key(&repo));
+    let mut lock_order = [source, &repo].map(R::publish_lock_key);
 
-    let _guard = lock.lock().await;
+    lock_order.sort();
+
+    let [first, second] = lock_order.map(|key| state.publish_lock(&key));
+
+    let _first_guard = first.lock().await;
+
+    let _second_guard = second.lock().await;
 
     let copied = transaction
         .copy_repository::<R>(&state, &repo, source, audit)

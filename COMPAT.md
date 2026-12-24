@@ -574,8 +574,11 @@ curl -f -u user:pass -X POST -H 'X-Nora-Copy-Source: staging' -H 'X-Nora-Transac
   publishes what the source has then, not what left it since the first call. After the commit it gets
   the same answer and copies nothing, also when the source has changed or is gone: use a new id for
   each copy.
-- A package that leaves the source or changes in it during the copy makes the call `409`, and
-  `release` is not changed. The transaction stays open, and a repeated call reads the source again.
+- A write to the source waits until the copy ends, so `release` gets exactly the packages that the
+  source has during the call. The first read of a new index of the source waits too.
+- A package that the metadata of the source names, but that is missing or has other bytes, makes the
+  call `409`, for example after a change by hand in the storage. `release` is not changed. The
+  transaction stays open, and a repeated call reads the source again.
 - A source with no packages is `404`, and a source that is the target is `400`. An id that is
   expired, or that a commit of uploads used, is `410`. A source or a target in `[rpm.proxies]` or
   `[deb.proxies]` is `409`.

@@ -1,4 +1,12 @@
-use std::{fs::File, io::Read, path::PathBuf, rc::Rc, time::UNIX_EPOCH};
+use std::{
+    fs::File,
+    future::Future,
+    io::Read,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, UNIX_EPOCH},
+};
 
 use axum::{
     body::Bytes,
@@ -6,6 +14,10 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     Extension,
+};
+use tokio::{
+    sync::Mutex,
+    time::{sleep, timeout},
 };
 
 use super::{
@@ -318,6 +330,15 @@ impl Repo {
             .unwrap();
     }
 
+    fn publish_lock(&self) -> Arc<Mutex<()>> {
+        let key = match self.kind {
+            Kind::Rpm => Rpm::publish_lock_key(self.name),
+            Kind::Deb => Deb::publish_lock_key(self.name),
+        };
+
+        self.ctx.state.publish_lock(&key)
+    }
+
     async fn stored(&self) -> Vec<(String, Bytes)> {
         let storage = &self.ctx.state.storage;
 
@@ -442,6 +463,18 @@ fn committed(packages: usize) -> TransactionState {
             copied: None,
         },
     }
+}
+
+async fn wait_for_calls(lock: &Arc<Mutex<()>>, calls: usize) {
+    let holders = calls + 2;
+
+    while Arc::strong_count(lock) < holders {
+        sleep(Duration::from_millis(1)).await;
+    }
+}
+
+async fn in_time<T>(calls: impl Future<Output = T>) -> T {
+    timeout(Duration::from_secs(30), calls).await.unwrap()
 }
 
 fn copying(source: &str) -> TransactionState {
@@ -621,6 +654,8 @@ on_each_registry! {
     a_copy_with_the_id_of_a_copy_of_another_source_is_409_and_changes_nothing,
     a_copy_of_a_package_name_that_an_object_store_encodes_is_published,
     a_copy_writes_one_audit_entry,
+    a_write_to_the_source_waits_for_the_copy,
+    two_copies_in_opposite_directions_both_end,
 }
 
 async fn a_staged_package_is_not_in_the_index(kind: Kind) {
@@ -1963,6 +1998,101 @@ async fn a_copy_writes_one_audit_entry(kind: Kind) {
     assert_eq!(
         entries,
         [["copy", "myrepo/build-42", "staging: 2 copied, 0 present"]]
+    );
+}
+
+async fn a_write_to_the_source_waits_for_the_copy(kind: Kind) {
+    let repo = Repo::new(kind);
+
+    let source = repo.sibling("early");
+
+    source.upload("a").await;
+
+    let before = source.stored().await;
+
+    let (source_lock, target_lock) = (source.publish_lock(), repo.publish_lock());
+
+    let target_guard = target_lock.lock().await;
+
+    let path = kind.path("a");
+
+    let waiting = async {
+        wait_for_calls(&source_lock, 3).await;
+
+        let unchanged = source.stored().await == before;
+
+        drop(target_guard);
+
+        unchanged
+    };
+
+    let (copy, deleted, uploaded, unchanged) = in_time(async {
+        tokio::join!(
+            repo.copy_from("early"),
+            source.call(Method::DELETE, &path),
+            source.upload("b"),
+            waiting
+        )
+    })
+    .await;
+
+    assert_eq!(
+        (
+            unchanged,
+            copy,
+            repo.indexed().await,
+            [deleted.status(), uploaded],
+            source.indexed().await
+        ),
+        (
+            true,
+            copied(1, 0),
+            kind.paths(&["a"]),
+            [StatusCode::NO_CONTENT, StatusCode::CREATED],
+            kind.paths(&["b"])
+        )
+    );
+}
+
+async fn two_copies_in_opposite_directions_both_end(kind: Kind) {
+    let repo = Repo::new(kind);
+
+    let other = repo.source(&["b"]).await;
+
+    repo.upload("a").await;
+
+    let locks = [repo.publish_lock(), other.publish_lock()];
+
+    let guards = [locks[0].lock().await, locks[1].lock().await];
+
+    let release = async {
+        for lock in &locks {
+            wait_for_calls(lock, 2).await;
+        }
+
+        drop(guards);
+    };
+
+    let (to_other, from_other, ()) = in_time(async {
+        tokio::join!(
+            other.copy(vec![(COPY_SOURCE, "myrepo"), (HEADER, "build-1")]),
+            repo.copy(vec![(COPY_SOURCE, "staging"), (HEADER, "build-2")]),
+            release
+        )
+    })
+    .await;
+
+    assert_eq!(
+        (
+            to_other,
+            from_other,
+            [repo.indexed().await, other.indexed().await]
+        ),
+        (
+            copied(1, 0),
+            copied(1, 1),
+            [(); 2].map(|()| kind.paths(&["a", "b"]))
+        )
     );
 }
 
