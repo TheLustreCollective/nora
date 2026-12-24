@@ -1039,6 +1039,10 @@ pub enum Skipped {
     /// Nothing of a registry was planned, or deleted from the failure on: a listing it needs
     /// failed.
     Registry(crate::registry_type::RegistryType, ListingFailed),
+    Repository {
+        name: String,
+        error: String,
+    },
     /// One version left out whole: the store did not answer for the age of one of its keys.
     Version(SkippedVersion),
 }
@@ -1069,19 +1073,18 @@ impl RetentionResult {
     /// What an operator reads about the skipped versions: one line per rule with their number,
     /// and at most `examples` of them by name. Empty when nothing was skipped.
     pub fn skipped_report(&self, examples: usize) -> Vec<String> {
-        let registries = self.skipped.iter().filter_map(|s| match s {
+        let registries_and_repositories = self.skipped.iter().filter_map(|s| match s {
             Skipped::Registry(registry, why) => Some(format!(
                 "registry `{}`: nothing planned or deleted from the failure on — {why}",
                 registry.as_str()
             )),
+            Skipped::Repository { name, error } => Some(format!(
+                "repository `{name}`: nothing deleted, a stopped commit was not completed — {error}"
+            )),
             Skipped::Version(_) => None,
         });
-        let versions = self.skipped.iter().filter_map(|s| match s {
-            Skipped::Version(v) => Some(v),
-            Skipped::Registry(..) => None,
-        });
-        registries
-            .chain(skipped_version_lines(versions, examples))
+        registries_and_repositories
+            .chain(skipped_version_lines(self.skipped_versions(), examples))
             .collect()
     }
 
@@ -1089,7 +1092,7 @@ impl RetentionResult {
     pub fn skipped_versions(&self) -> impl Iterator<Item = &SkippedVersion> {
         self.skipped.iter().filter_map(|s| match s {
             Skipped::Version(v) => Some(v),
-            Skipped::Registry(..) => None,
+            Skipped::Registry(..) | Skipped::Repository { .. } => None,
         })
     }
 }
@@ -1189,20 +1192,14 @@ async fn complete_commits(
     storage: &Storage,
     publish_locks: &PublishLocks,
     repository: &str,
-) -> bool {
-    let completed = if let Some(repo) = repository.strip_prefix("rpm:") {
+) -> Result<(), String> {
+    if let Some(repo) = repository.strip_prefix("rpm:") {
         complete_commits_of::<crate::registry::rpm::Rpm>(storage, publish_locks, repo).await
     } else if let Some(repo) = repository.strip_prefix("deb:") {
         complete_commits_of::<crate::registry::deb::Deb>(storage, publish_locks, repo).await
     } else {
         Ok(())
-    };
-
-    if let Err(e) = &completed {
-        tracing::error!(repository = %repository, error = %e, "retention: committed transaction not completed — nothing of the repository deleted, the next run tries again");
     }
-
-    completed.is_ok()
 }
 
 async fn complete_commits_of<R: HostedRegistry>(
@@ -1334,9 +1331,18 @@ pub async fn run_retention(
             let completed = match commits_completed.get(repository) {
                 Some(completed) => *completed,
                 None => {
-                    let completed = complete_commits(storage, publish_locks, repository).await;
+                    let outcome = complete_commits(storage, publish_locks, repository).await;
+
+                    let completed = outcome.is_ok();
 
                     commits_completed.insert(repository.to_string(), completed);
+
+                    if let Err(error) = outcome {
+                        skipped.push(Skipped::Repository {
+                            name: repository.to_string(),
+                            error,
+                        });
+                    }
 
                     completed
                 }
@@ -6465,7 +6471,7 @@ mod pypi_inputs_listed_in_full {
                 .iter()
                 .filter_map(|s| match s {
                     Skipped::Registry(registry, why) => Some((*registry, why.prefix.as_str())),
-                    Skipped::Version(_) => None,
+                    Skipped::Repository { .. } | Skipped::Version(_) => None,
                 })
                 .collect::<Vec<_>>(),
             vec![(crate::registry_type::RegistryType::PyPI, prefix)],
@@ -6571,7 +6577,7 @@ mod pypi_inputs_listed_in_full {
                 .iter()
                 .filter_map(|s| match s {
                     Skipped::Registry(registry, why) => Some((*registry, why.prefix.as_str())),
-                    Skipped::Version(_) => None,
+                    Skipped::Repository { .. } | Skipped::Version(_) => None,
                 })
                 .collect::<Vec<_>>(),
             vec![(
@@ -6626,7 +6632,7 @@ mod pypi_inputs_listed_in_full {
                 .iter()
                 .filter_map(|s| match s {
                     Skipped::Registry(registry, why) => Some((*registry, why.prefix.as_str())),
-                    Skipped::Version(_) => None,
+                    Skipped::Repository { .. } | Skipped::Version(_) => None,
                 })
                 .collect::<Vec<_>>(),
             vec![(
@@ -6681,7 +6687,7 @@ mod every_listing_reaches_the_report {
                 .iter()
                 .filter_map(|s| match s {
                     Skipped::Registry(r, why) => Some((r.as_str(), why.prefix.as_str())),
-                    Skipped::Version(_) => None,
+                    Skipped::Repository { .. } | Skipped::Version(_) => None,
                 })
                 .collect();
             if reported != vec![(registry, prefix)] {

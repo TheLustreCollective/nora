@@ -17,11 +17,11 @@ use crate::{
     backup::{create_backup, restore_backup},
     config::{registry::RepoProxyEntry, RetentionRule, ScopeEnforcement},
     registry::{deb::Deb, rpm::Rpm},
-    retention::{hosted, run_retention, RetentionResult},
+    retention::{hosted, run_retention, RetentionResult, SKIPPED_EXAMPLES},
     test_helpers::{
         body_bytes, create_test_context, create_test_context_in_memory,
-        create_test_context_with_config, create_test_context_with_storage, mutation_probe, send,
-        send_with_headers, TestContext,
+        create_test_context_with_config, create_test_context_with_storage, mutation_probe,
+        outage_storage, send, send_with_headers, TestContext,
     },
     AppState,
 };
@@ -393,6 +393,7 @@ on_each_registry! {
     a_commit_that_stopped_before_it_dropped_the_staged_pair_is_completed,
     a_delete_after_a_stopped_commit_removes_the_package,
     a_retention_run_after_a_stopped_commit_removes_the_package,
+    a_retention_run_names_a_repository_whose_commits_it_cannot_complete,
     a_reindex_completes_a_stopped_commit_before_it_reconciles,
     a_transaction_expires_a_day_after_its_last_change,
     an_expired_id_answers_410,
@@ -812,6 +813,46 @@ async fn a_retention_run_after_a_stopped_commit_removes_the_package(kind: Kind) 
         (repo.get("a").await.status(), repo.indexed().await),
         (StatusCode::NOT_FOUND, kind.paths(&["b"]))
     );
+}
+
+async fn a_retention_run_names_a_repository_whose_commits_it_cannot_complete(kind: Kind) {
+    let (storage, outage) = outage_storage();
+
+    let repo = Repo {
+        kind,
+        ctx: create_test_context_with_storage(storage),
+    };
+
+    let registry = kind.registry();
+
+    let packages =
+        ["myrepo", "otherrepo"].map(|name| format!("/{registry}/{name}/pool/a.{registry}"));
+
+    for package in &packages {
+        send(&repo.ctx.app, Method::PUT, package, kind.body("a", "1.0")).await;
+    }
+
+    outage.fail_listings_of(&format!("{PREFIX}{registry}/myrepo/"));
+
+    let report = repo
+        .retain_none(None)
+        .await
+        .skipped_report(SKIPPED_EXAMPLES)
+        .join("\n");
+
+    let mut answers = Vec::new();
+
+    for package in &packages {
+        answers.push(send(&repo.ctx.app, Method::GET, package, "").await.status());
+    }
+
+    assert_eq!(answers, [StatusCode::OK, StatusCode::NOT_FOUND]);
+
+    let cause = format!("list {PREFIX}{registry}/myrepo/");
+
+    for says in [format!("`{registry}:myrepo`"), cause] {
+        assert!(report.contains(&says), "lacks {says:?}: {report}");
+    }
 }
 
 async fn a_reindex_completes_a_stopped_commit_before_it_reconciles(kind: Kind) {
