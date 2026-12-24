@@ -130,6 +130,9 @@ use crate::AppState;
         crate::openapi::rpm_delete,
         crate::openapi::rpm_pubkey,
         crate::openapi::rpm_reindex,
+        crate::openapi::rpm_transaction_open,
+        crate::openapi::rpm_transaction_commit,
+        crate::openapi::rpm_transaction_abort,
         // Debian (APT)
         crate::openapi::deb_release,
         crate::openapi::deb_dist_release,
@@ -140,6 +143,9 @@ use crate::AppState;
         crate::openapi::deb_delete,
         crate::openapi::deb_pubkey,
         crate::openapi::deb_reindex,
+        crate::openapi::deb_transaction_open,
+        crate::openapi::deb_transaction_commit,
+        crate::openapi::deb_transaction_abort,
         // CPAN
         crate::openapi::cpan_index,
         crate::openapi::cpan_download,
@@ -1183,11 +1189,15 @@ pub async fn rpm_pinned_download() {}
     tag = "rpm",
     params(
         ("repo" = String, Path, description = "Repository name"),
-        ("path" = String, Path, description = "Package path, must end in .rpm")
+        ("path" = String, Path, description = "Package path, must end in .rpm"),
+        ("X-Nora-Transaction" = Option<String>, Header, description = "Id of an open transaction. The package is stored in the transaction and is published by its commit")
     ),
     responses(
-        (status = 201, description = "Package stored and repodata regenerated"),
-        (status = 400, description = "Invalid path (a first segment of @sha256: too) or not a valid RPM", body = ErrorResponse),
+        (status = 201, description = "Package stored and repodata regenerated, or stored in the transaction"),
+        (status = 400, description = "Invalid path (a first segment of @sha256: or - too) or not a valid RPM", body = ErrorResponse),
+        (status = 404, description = "With X-Nora-Transaction: the transaction is not open"),
+        (status = 409, description = "The repository is proxied. With X-Nora-Transaction: the path is already published"),
+        (status = 410, description = "With X-Nora-Transaction: the transaction is committed or expired"),
         (status = 413, description = "File exceeds rpm.max_file_size"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
@@ -1222,7 +1232,7 @@ pub async fn rpm_download() {}
     ),
     responses(
         (status = 204, description = "Package deleted and repodata regenerated"),
-        (status = 400, description = "Invalid path (a first segment of @sha256: too)", body = ErrorResponse),
+        (status = 400, description = "Invalid path (a first segment of @sha256: or - too)", body = ErrorResponse),
         (status = 404, description = "Package not found"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
@@ -1261,6 +1271,66 @@ pub async fn rpm_pubkey() {}
     )
 )]
 pub async fn rpm_reindex() {}
+
+/// Open a package transaction, or renew one that is open
+#[utoipa::path(
+    post,
+    path = "/rpm/{repo}/-/transactions/{id}",
+    tag = "rpm",
+    params(
+        ("repo" = String, Path, description = "Repository name"),
+        ("id" = String, Path, description = "Transaction id, chosen by the client: 1 to 64 characters from A-Z, a-z, 0-9, '.', '_' and '-'; no '.' first and no '..'")
+    ),
+    responses(
+        (status = 200, description = "The transaction is open. Also the answer for a committed id, which stays committed"),
+        (status = 400, description = "Invalid repository name or transaction id"),
+        (status = 403, description = "The token has no access to this repository"),
+        (status = 409, description = "The repository is proxied"),
+        (status = 410, description = "The transaction is expired"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn rpm_transaction_open() {}
+
+/// Publish every package of a transaction with one index rebuild
+#[utoipa::path(
+    post,
+    path = "/rpm/{repo}/-/transactions/{id}/commit",
+    tag = "rpm",
+    params(
+        ("repo" = String, Path, description = "Repository name"),
+        ("id" = String, Path, description = "Transaction id, chosen by the client: 1 to 64 characters from A-Z, a-z, 0-9, '.', '_' and '-'; no '.' first and no '..'")
+    ),
+    responses(
+        (status = 200, description = "Committed; JSON count of packages. A repeated commit gets the same answer"),
+        (status = 400, description = "Invalid repository name or transaction id"),
+        (status = 403, description = "The token has no access to this repository"),
+        (status = 404, description = "The transaction is not open"),
+        (status = 409, description = "The repository is proxied"),
+        (status = 410, description = "The transaction is expired"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn rpm_transaction_commit() {}
+
+/// Remove a transaction and its packages
+#[utoipa::path(
+    delete,
+    path = "/rpm/{repo}/-/transactions/{id}",
+    tag = "rpm",
+    params(
+        ("repo" = String, Path, description = "Repository name"),
+        ("id" = String, Path, description = "Transaction id, chosen by the client: 1 to 64 characters from A-Z, a-z, 0-9, '.', '_' and '-'; no '.' first and no '..'")
+    ),
+    responses(
+        (status = 204, description = "Removed, or there was no such transaction"),
+        (status = 400, description = "Invalid repository name or transaction id"),
+        (status = 403, description = "The token has no access to this repository"),
+        (status = 409, description = "The transaction is committed, or the repository is proxied"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn rpm_transaction_abort() {}
 
 // -------------------- Debian (APT) --------------------
 
@@ -1348,11 +1418,15 @@ pub async fn deb_pinned_download() {}
         ("repo" = String, Path, description = "Repository name"),
         ("path" = String, Path, description = "Package path, must end in .deb"),
         ("distribution" = Option<String>, Query, description = "Publish into the structured layout under dists/{distribution}/ (omit for a flat repository)"),
-        ("component" = Option<String>, Query, description = "Component within the distribution (default: main; requires distribution)")
+        ("component" = Option<String>, Query, description = "Component within the distribution (default: main; requires distribution)"),
+        ("X-Nora-Transaction" = Option<String>, Header, description = "Id of an open transaction. The package is stored in the transaction and is published by its commit")
     ),
     responses(
-        (status = 201, description = "Package stored and indexes regenerated"),
-        (status = 400, description = "Invalid path (a first segment of @sha256: too), placement, or not a valid deb", body = ErrorResponse),
+        (status = 201, description = "Package stored and indexes regenerated, or stored in the transaction"),
+        (status = 400, description = "Invalid path (a first segment of @sha256: or - too), placement, or not a valid deb", body = ErrorResponse),
+        (status = 404, description = "With X-Nora-Transaction: the transaction is not open"),
+        (status = 409, description = "The repository is proxied. With X-Nora-Transaction: the path is already published"),
+        (status = 410, description = "With X-Nora-Transaction: the transaction is committed or expired"),
         (status = 413, description = "File exceeds deb.max_file_size"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
@@ -1389,7 +1463,7 @@ pub async fn deb_download() {}
     ),
     responses(
         (status = 204, description = "Package deleted and indexes regenerated"),
-        (status = 400, description = "Invalid path (a first segment of @sha256: too)", body = ErrorResponse),
+        (status = 400, description = "Invalid path (a first segment of @sha256: or - too)", body = ErrorResponse),
         (status = 404, description = "Package not found"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
@@ -1428,6 +1502,66 @@ pub async fn deb_pubkey() {}
     )
 )]
 pub async fn deb_reindex() {}
+
+/// Open a package transaction, or renew one that is open
+#[utoipa::path(
+    post,
+    path = "/deb/{repo}/-/transactions/{id}",
+    tag = "deb",
+    params(
+        ("repo" = String, Path, description = "Repository name"),
+        ("id" = String, Path, description = "Transaction id, chosen by the client: 1 to 64 characters from A-Z, a-z, 0-9, '.', '_' and '-'; no '.' first and no '..'")
+    ),
+    responses(
+        (status = 200, description = "The transaction is open. Also the answer for a committed id, which stays committed"),
+        (status = 400, description = "Invalid repository name or transaction id"),
+        (status = 403, description = "The token has no access to this repository"),
+        (status = 409, description = "The repository is proxied"),
+        (status = 410, description = "The transaction is expired"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn deb_transaction_open() {}
+
+/// Publish every package of a transaction with one index rebuild
+#[utoipa::path(
+    post,
+    path = "/deb/{repo}/-/transactions/{id}/commit",
+    tag = "deb",
+    params(
+        ("repo" = String, Path, description = "Repository name"),
+        ("id" = String, Path, description = "Transaction id, chosen by the client: 1 to 64 characters from A-Z, a-z, 0-9, '.', '_' and '-'; no '.' first and no '..'")
+    ),
+    responses(
+        (status = 200, description = "Committed; JSON count of packages. A repeated commit gets the same answer"),
+        (status = 400, description = "Invalid repository name or transaction id"),
+        (status = 403, description = "The token has no access to this repository"),
+        (status = 404, description = "The transaction is not open"),
+        (status = 409, description = "The repository is proxied"),
+        (status = 410, description = "The transaction is expired"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn deb_transaction_commit() {}
+
+/// Remove a transaction and its packages
+#[utoipa::path(
+    delete,
+    path = "/deb/{repo}/-/transactions/{id}",
+    tag = "deb",
+    params(
+        ("repo" = String, Path, description = "Repository name"),
+        ("id" = String, Path, description = "Transaction id, chosen by the client: 1 to 64 characters from A-Z, a-z, 0-9, '.', '_' and '-'; no '.' first and no '..'")
+    ),
+    responses(
+        (status = 204, description = "Removed, or there was no such transaction"),
+        (status = 400, description = "Invalid repository name or transaction id"),
+        (status = 403, description = "The token has no access to this repository"),
+        (status = 409, description = "The transaction is committed, or the repository is proxied"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn deb_transaction_abort() {}
 
 // -------------------- CPAN --------------------
 
