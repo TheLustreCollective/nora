@@ -9,7 +9,7 @@ use axum::{
 };
 
 use super::{
-    abort, commit, copy_repository, maintain, now_unix, open, Counts, HostedRegistry,
+    abort, commit, copy_repository, maintain, now_unix, open, Copied, HostedRegistry, Outcome,
     TransactionId, TransactionState, COPY_SOURCE, HEADER, OPEN_SECS, PREFIX, REMEMBERED_SECS,
 };
 use crate::{
@@ -418,9 +418,9 @@ fn filenames(packages: &str) -> Vec<String> {
 fn committed(packages: usize) -> TransactionState {
     TransactionState::Committed {
         at: now_unix(),
-        counts: Counts {
+        outcome: Outcome {
             packages,
-            present: None,
+            copied: None,
         },
     }
 }
@@ -587,6 +587,7 @@ on_each_registry! {
     a_copy_from_or_to_a_proxied_repository_is_409,
     a_copy_with_an_expired_id_is_410,
     a_copy_with_an_id_that_uploads_committed_is_410,
+    a_copy_with_the_id_of_a_copy_of_another_source_is_409_and_changes_nothing,
     a_copy_of_a_package_name_that_an_object_store_encodes_is_published,
     a_copy_writes_one_audit_entry,
 }
@@ -1148,9 +1149,9 @@ async fn an_old_published_or_expired_id_is_forgotten(kind: Kind) {
         "build-1",
         TransactionState::Published {
             at: 0,
-            counts: Counts {
+            outcome: Outcome {
                 packages: 1,
-                present: None,
+                copied: None,
             },
         },
     )
@@ -1602,12 +1603,15 @@ async fn a_copy_that_stopped_after_its_marker_is_completed(kind: Kind) {
     repo.stage_by_hand(&source, &[kind.sidecar("a"), kind.staged("a")])
         .await;
 
-    let counts = Counts {
+    let outcome = Outcome {
         packages: 1,
-        present: Some(3),
+        copied: Some(Copied {
+            source: "staging".to_string(),
+            present: 3,
+        }),
     };
 
-    repo.mark(ID, TransactionState::Committed { at: 0, counts })
+    repo.mark(ID, TransactionState::Committed { at: 0, outcome })
         .await;
 
     assert_eq!(
@@ -1733,6 +1737,27 @@ async fn a_copy_with_an_id_that_uploads_committed_is_410(kind: Kind) {
     repo.commit(ID).await;
 
     assert_eq!(repo.copy_from("staging").await.0, StatusCode::GONE);
+}
+
+async fn a_copy_with_the_id_of_a_copy_of_another_source_is_409_and_changes_nothing(kind: Kind) {
+    let repo = Repo::new(kind);
+
+    repo.source(&["a"]).await;
+
+    repo.sibling("nightly").upload("b").await;
+
+    let first = repo.copy_from("staging").await;
+
+    let before = (repo.stored().await, repo.internal().await);
+
+    let (other, _) = repo.copy_from("nightly").await;
+
+    let unchanged = (repo.stored().await, repo.internal().await) == before;
+
+    assert_eq!(
+        (other, unchanged, repo.copy_from("staging").await == first),
+        (StatusCode::CONFLICT, true, true)
+    );
 }
 
 async fn a_copy_of_a_package_name_that_an_object_store_encodes_is_published(kind: Kind) {

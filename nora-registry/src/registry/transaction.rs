@@ -140,11 +140,31 @@ impl IntoResponse for Refusal {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct Counts {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Copied {
+    source: String,
+    present: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Outcome {
     packages: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    present: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    copied: Option<Copied>,
+}
+
+impl IntoResponse for Outcome {
+    fn into_response(self) -> Response {
+        let packages = self.packages;
+
+        Json(match self.copied {
+            None => serde_json::json!({ "packages": packages }),
+            Some(Copied { present, .. }) => {
+                serde_json::json!({ "packages": packages, "present": present })
+            }
+        })
+        .into_response()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,12 +174,12 @@ enum TransactionState {
     Committed {
         at: i64,
         #[serde(flatten)]
-        counts: Counts,
+        outcome: Outcome,
     },
     Published {
         at: i64,
         #[serde(flatten)]
-        counts: Counts,
+        outcome: Outcome,
     },
     Expired {
         at: i64,
@@ -355,19 +375,19 @@ impl<'a> Transaction<'a> {
         match self.state().await? {
             None => Ok(not_open()),
             Some(TransactionState::Expired { .. }) => Ok(expired()),
-            Some(TransactionState::Published { counts, .. }) => Ok(Json(counts).into_response()),
-            Some(TransactionState::Committed { counts, .. }) => {
-                self.publish::<R>(state, repo, counts).await?;
+            Some(TransactionState::Published { outcome, .. }) => Ok(outcome.into_response()),
+            Some(TransactionState::Committed { outcome, .. }) => {
+                self.publish::<R>(state, repo, &outcome).await?;
 
-                Ok(Json(counts).into_response())
+                Ok(outcome.into_response())
             }
             Some(TransactionState::Open) => {
-                let counts = Counts {
+                let outcome = Outcome {
                     packages: self.staged_packages().await?,
-                    present: None,
+                    copied: None,
                 };
 
-                self.commit_open::<R>(state, repo, counts, audit).await
+                self.commit_open::<R>(state, repo, outcome, audit).await
             }
         }
     }
@@ -376,12 +396,12 @@ impl<'a> Transaction<'a> {
         &self,
         state: &AppState,
         repo: &str,
-        counts: Counts,
+        outcome: Outcome,
         audit: AuditEntry,
     ) -> Result<Response, String> {
         self.mark(TransactionState::Committed {
             at: now_unix(),
-            counts,
+            outcome: outcome.clone(),
         })
         .await?;
 
@@ -394,9 +414,9 @@ impl<'a> Transaction<'a> {
 
         state.audit.log(audit);
 
-        self.publish::<R>(state, repo, counts).await?;
+        self.publish::<R>(state, repo, &outcome).await?;
 
-        Ok(Json(counts).into_response())
+        Ok(outcome.into_response())
     }
 
     async fn copy_repository<R: HostedRegistry>(
@@ -408,15 +428,21 @@ impl<'a> Transaction<'a> {
     ) -> Result<Response, String> {
         match self.state().await? {
             None | Some(TransactionState::Open) => {}
+            Some(TransactionState::Expired { .. }) => return Ok(expired()),
             Some(
-                TransactionState::Committed { counts, .. }
-                | TransactionState::Published { counts, .. },
-            ) if counts.present.is_none() => return Ok(committed()),
-            Some(
-                TransactionState::Committed { .. }
-                | TransactionState::Published { .. }
-                | TransactionState::Expired { .. },
-            ) => return self.commit::<R>(state, repo, audit).await,
+                TransactionState::Committed { outcome, .. }
+                | TransactionState::Published { outcome, .. },
+            ) => {
+                return match outcome.copied {
+                    None => Ok(committed()),
+                    Some(copied) if copied.source != source => Ok((
+                        StatusCode::CONFLICT,
+                        "Transaction is a copy of another repository",
+                    )
+                        .into_response()),
+                    Some(_) => self.commit::<R>(state, repo, audit).await,
+                };
+            }
         }
 
         let records: Vec<R::Record> =
@@ -457,10 +483,7 @@ impl<'a> Transaction<'a> {
 
         self.mark(TransactionState::Open).await?;
 
-        let counts = Counts {
-            packages: missing.len(),
-            present: Some(present.len()),
-        };
+        let packages = missing.len();
 
         let now = cache_ttl::now_unix();
 
@@ -471,15 +494,19 @@ impl<'a> Transaction<'a> {
             .await?;
 
         let audit = AuditEntry {
-            detail: format!(
-                "{source}: {} copied, {} present",
-                counts.packages,
-                present.len()
-            ),
+            detail: format!("{source}: {packages} copied, {} present", present.len()),
             ..audit
         };
 
-        self.commit_open::<R>(state, repo, counts, audit).await
+        let outcome = Outcome {
+            packages,
+            copied: Some(Copied {
+                source: source.to_string(),
+                present: present.len(),
+            }),
+        };
+
+        self.commit_open::<R>(state, repo, outcome, audit).await
     }
 
     async fn stage_copy<R: HostedRegistry>(
@@ -527,7 +554,7 @@ impl<'a> Transaction<'a> {
         &self,
         state: &AppState,
         repo: &str,
-        counts: Counts,
+        outcome: &Outcome,
     ) -> Result<(), String> {
         R::rebuild_index(self.storage, state.signer.as_deref(), repo).await?;
 
@@ -535,7 +562,7 @@ impl<'a> Transaction<'a> {
 
         self.mark(TransactionState::Published {
             at: now_unix(),
-            counts,
+            outcome: outcome.clone(),
         })
         .await
     }
@@ -653,8 +680,8 @@ impl<'a> Transaction<'a> {
                 Some(until) if until <= now => self.expire(now).await,
                 Some(_) | None => Ok(()),
             },
-            Some(TransactionState::Committed { counts, .. }) => {
-                self.publish::<R>(state, repo, counts).await
+            Some(TransactionState::Committed { outcome, .. }) => {
+                self.publish::<R>(state, repo, &outcome).await
             }
             Some(TransactionState::Published { at, .. } | TransactionState::Expired { at })
                 if now - at >= REMEMBERED_SECS =>

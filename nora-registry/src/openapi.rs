@@ -1349,7 +1349,7 @@ pub async fn rpm_transaction_abort() {}
         (status = 400, description = "Invalid repository name or transaction id, or the source is not another repository"),
         (status = 403, description = "The token has no access to this repository"),
         (status = 404, description = "The source repository has no packages"),
-        (status = 409, description = "The repository has a package with the same path and other bytes, or one of the repositories is proxied"),
+        (status = 409, description = "The repository has a package with the same path and other bytes, the id is of a committed copy of another source, or one of the repositories is proxied"),
         (status = 410, description = "The transaction is expired, or it was committed with uploads"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
@@ -1602,7 +1602,7 @@ pub async fn deb_transaction_abort() {}
         (status = 400, description = "Invalid repository name or transaction id, or the source is not another repository"),
         (status = 403, description = "The token has no access to this repository"),
         (status = 404, description = "The source repository has no packages"),
-        (status = 409, description = "The repository has a package with the same path and other bytes, or one of the repositories is proxied"),
+        (status = 409, description = "The repository has a package with the same path and other bytes, the id is of a committed copy of another source, or one of the repositories is proxied"),
         (status = 410, description = "The transaction is expired, or it was committed with uploads"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
