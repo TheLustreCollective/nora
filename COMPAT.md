@@ -542,6 +542,9 @@ curl -f -u user:pass -X POST "$repo/-/transactions/build-42/commit"
   retention do not see them.
 - During a commit, a client that knows the path of a package can get it before the index names it.
   In a deb repo each distribution has its own index, and the indexes change one after the other.
+- An index rebuild of a deb repo writes `InRelease` last, and that one write shows the new state to
+  apt. `Release` and `Release.gpg` are two writes: a client that reads this detached pair during a
+  rebuild can get a signature that does not match, and its retry succeeds.
 - A repo in `[rpm.proxies]` or `[deb.proxies]` has no transactions: `409`.
 - Paths below `-/` are reserved: an upload or a delete of a package there is `400`.
 
@@ -620,7 +623,7 @@ InRelease/Release.gpg) are served verbatim within `deb.metadata_ttl` seconds
 | Public key (`pubkey.gpg`) | Full | Armored, for the `signed-by` keyring; key auto-generated at first boot |
 | Reconcile (`POST {repo}/-/reindex`) | Full | Heals out-of-band storage changes: drops orphan metadata, adopts added packages (into the flat layout — placement is upload-time intent), rebuilds + re-signs indexes |
 | Package transactions (`{repo}/-/transactions/{id}`) | Full | Hosted repos only: many packages, published together with one index rebuild. A package keeps the `distribution` and `component` of its upload. The rules are those of [RPM](#rpm-yumdnf) |
-| by-hash | Partial | A signed hosted repo stores `by-hash/SHA256/{sha256}` copies of the index files of each `InRelease` it keeps for a pin, and does not say `Acquire-By-Hash`; index files are served `Cache-Control: no-cache`. A proxied repo serves the upstream's by-hash files from the store (see below) |
+| by-hash | Full | A hosted repo says `Acquire-By-Hash: yes` and stores a `by-hash/SHA256/{sha256}` copy of each index file before the `Release` that lists it, so a client that has the `InRelease` from before a publish still gets the files it lists (see below). SHA256 only. Index files are served `Cache-Control: no-cache`. A proxied repo serves the upstream's by-hash files from the store (see below) |
 | Translations / Contents indexes | — | Not generated (proxied repos pass them through) |
 | Upstream proxy | Full | Per-repo pull-through via `[deb.proxies]`; digest quarantine via `[curation.deb]`. A package is never held in memory to read or serve it: a missing one is downloaded whole to a temp file, stored, then streamed from storage with its pin checked, and parallel requests for it share one download. A package above `deb.max_file_size` is 413 and not stored; a package the store refuses to write is served from the downloaded file. If the temp file cannot be created, the package is streamed from the upstream and not stored, and the stream breaks off at `deb.max_file_size`; with digest quarantine on, that request is 500. An upstream `429` for a file NORA holds no copy of is answered `429` with `Retry-After`, and that upstream is not asked again until then; a stale metadata copy is still served. The window is each configured upstream's, so a rate limit on one repo's mirror does not answer for another repo; the circuit breaker stays one for the format. apt (2.6, 2.8) retries the `429` three times, 1, 2 and 4 seconds apart, and fails at once on a `404` (measured through NORA). `deb.upstream_429_retryable = false` (`NORA_DEB_UPSTREAM_429_RETRYABLE`) answers `404`, as 1.4.14 did (#1325) |
 | Offline mirror | Full | `nora mirror deb --repo <name> [--dist <dist>] [--component main] [--arch amd64]` warms the full package set |
@@ -630,9 +633,9 @@ InRelease/Release.gpg) are served verbatim within `deb.metadata_ttl` seconds
 Pinned repo state. Each `InRelease` NORA serves to a `GET` is kept by its sha256 and its
 path. For a proxied repo, an index file named `by-hash/{algorithm}/{hash}` is read from the
 store with no upstream request; under `SHA256`, fetched bytes that do not match the name are
-`502` and not stored. For a hosted repo, the first keep of a state also stores a
-`by-hash/SHA256/{sha256}` copy of each index file the `InRelease` lists whose stored bytes
-match. A client that pins a repo state:
+`502` and not stored. For a hosted repo, each index rebuild stores the
+`by-hash/SHA256/{sha256}` copies, and the first keep of a state stores those that are missing
+and whose stored bytes match. A client that pins a repo state:
 
 1. Gets `/deb/{repo}/dists/{suite}/InRelease` (`/deb/{repo}/InRelease` for a flat repo). The
    answer names the pinned path in
@@ -671,7 +674,8 @@ fetches nothing. Limits:
   for, so a client that pins a state reads it soon after NORA served the `InRelease`.
 - Nothing is pruned (#1412): kept `InRelease` copies and by-hash files stay in storage, and proxy-cache
   eviction leaves by-hash files. A rebuild of a hosted repo deletes no by-hash file that a kept
-  `InRelease` names.
+  `InRelease` or the one it replaces names. Below `dists/` it deletes the others; a flat repo
+  keeps each by-hash file.
 - Hosted repo: a pin holds the `InRelease` and the index files it lists, not the packages. A
   package is the current one: a package deleted or replaced since is `404` or the new bytes.
 - Hosted repo: a state is kept when a client reads its `InRelease` with `GET`. A state that
