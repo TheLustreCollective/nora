@@ -626,8 +626,7 @@ pub(crate) async fn regenerate_indexes(
         }
     }
     let kept = kept_by_hash(storage, repo).await?;
-    let existing = storage
-        .list(&format!("{repo_prefix}dists/"))
+    let existing = super::keys_as_read(storage, &format!("{repo_prefix}dists/"))
         .await
         .map_err(|e| format!("list dists: {}", e.operator_detail()))?;
     for key in existing {
@@ -647,7 +646,7 @@ pub(crate) async fn regenerate_indexes(
 
 async fn kept_by_hash(storage: &crate::Storage, repo: &str) -> Result<BTreeSet<String>, String> {
     let prefix = format!("deb/{repo}/{META_DIR}/inrelease/");
-    let kept = super::read_keyed_blobs(storage, &prefix)
+    let kept = super::read_keyed_blobs_as_read(storage, &prefix)
         .await
         .map_err(|(key, e)| format!("read {key}: {e}"))?;
     Ok(kept
@@ -1472,7 +1471,7 @@ async fn reindex(
     let _guard = lock.lock().await;
 
     let prefix = format!("deb/{repo}/");
-    let keys = match state.storage.list(&prefix).await {
+    let keys = match super::keys_as_read(&state.storage, &prefix).await {
         Ok(k) => k,
         Err(e) => {
             tracing::error!(error = %e.operator_detail(), repo = %repo, "deb reindex: list failed");

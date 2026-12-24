@@ -744,7 +744,7 @@ pub(crate) async fn regenerate_repodata(
             return Ok(());
         }
     }
-    if let Ok(existing) = storage.list(&format!("rpm/{repo}/{REPODATA}/")).await {
+    if let Ok(existing) = super::keys_as_read(storage, &format!("rpm/{repo}/{REPODATA}/")).await {
         for key in existing {
             if key.ends_with("repomd.xml")
                 || key.ends_with("repomd.xml.asc")
@@ -761,7 +761,7 @@ pub(crate) async fn regenerate_repodata(
 }
 
 async fn kept_repodata(storage: &crate::Storage, repo: &str) -> Result<Vec<String>, String> {
-    let kept = super::read_keyed_blobs(storage, &format!("rpm/{repo}/{META_DIR}/repomd/"))
+    let kept = super::read_keyed_blobs_as_read(storage, &format!("rpm/{repo}/{META_DIR}/repomd/"))
         .await
         .map_err(|(key, e)| format!("read {key}: {e}"))?;
     Ok(kept
@@ -1356,7 +1356,7 @@ async fn reindex(
     let _guard = lock.lock().await;
 
     let prefix = format!("rpm/{repo}/");
-    let keys = match state.storage.list(&prefix).await {
+    let keys = match super::keys_as_read(&state.storage, &prefix).await {
         Ok(k) => k,
         Err(e) => {
             tracing::error!(error = %e.operator_detail(), repo = %repo, "rpm reindex: list failed");
