@@ -761,7 +761,7 @@ pub(crate) async fn regenerate_repodata(
 }
 
 async fn kept_repodata(storage: &crate::Storage, repo: &str) -> Result<Vec<String>, String> {
-    let kept = super::read_keyed_blobs(storage, &format!("rpm/{repo}/{META_DIR}/repomd/"))
+    let kept = super::read_keyed_blobs_as_read(storage, &format!("rpm/{repo}/{META_DIR}/repomd/"))
         .await
         .map_err(|(key, e)| format!("read {key}: {e}"))?;
     Ok(kept
@@ -4317,16 +4317,21 @@ mod object_store_names_tests {
     }
 
     #[tokio::test]
-    async fn an_upload_keeps_only_the_live_repodata_of_a_repository_with_an_encoded_name() {
+    async fn an_upload_keeps_the_pinned_and_the_live_repodata_of_a_repository_with_an_encoded_name()
+    {
         let ctx = create_test_context_in_memory(|_| {});
 
         upload(&ctx, "ci~run", "1.0").await;
 
+        let mut read = repodata(&ctx, "ci~run").await;
+
         upload(&ctx, "ci~run", "2.0").await;
 
-        let mut live = repodata(&ctx, "ci~run").await;
+        upload(&ctx, "ci~run", "3.0").await;
 
-        live.sort_unstable();
+        read.extend(repodata(&ctx, "ci~run").await);
+
+        read.sort_unstable();
 
         let mut stored: Vec<String> = ctx
             .state
@@ -4341,6 +4346,6 @@ mod object_store_names_tests {
 
         stored.sort_unstable();
 
-        assert_eq!((stored.len(), stored), (3, live));
+        assert_eq!((stored.len(), stored), (6, read));
     }
 }

@@ -229,11 +229,31 @@ pub(crate) async fn read_keyed_blobs(
     storage: &crate::storage::Storage,
     prefix: &str,
 ) -> Result<Vec<(String, axum::body::Bytes)>, (String, crate::storage::StorageError)> {
-    use futures::TryStreamExt;
     let keys = storage
         .list(prefix)
         .await
         .map_err(|e| (prefix.to_string(), e))?;
+
+    read_blobs(storage, keys).await
+}
+
+pub(crate) async fn read_keyed_blobs_as_read(
+    storage: &crate::storage::Storage,
+    prefix: &str,
+) -> Result<Vec<(String, axum::body::Bytes)>, (String, crate::storage::StorageError)> {
+    let keys = keys_as_read(storage, prefix)
+        .await
+        .map_err(|e| (prefix.to_string(), e))?;
+
+    read_blobs(storage, keys).await
+}
+
+async fn read_blobs(
+    storage: &crate::storage::Storage,
+    keys: Vec<String>,
+) -> Result<Vec<(String, axum::body::Bytes)>, (String, crate::storage::StorageError)> {
+    use futures::TryStreamExt;
+
     let read: Vec<Option<(String, axum::body::Bytes)>> = futures::stream::iter(keys)
         .map(|key| async move {
             match storage.get(&key).await {

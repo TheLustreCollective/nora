@@ -646,7 +646,7 @@ pub(crate) async fn regenerate_indexes(
 
 async fn kept_by_hash(storage: &crate::Storage, repo: &str) -> Result<BTreeSet<String>, String> {
     let prefix = format!("deb/{repo}/{META_DIR}/inrelease/");
-    let kept = super::read_keyed_blobs(storage, &prefix)
+    let kept = super::read_keyed_blobs_as_read(storage, &prefix)
         .await
         .map_err(|(key, e)| format!("read {key}: {e}"))?;
     Ok(kept
@@ -4386,6 +4386,28 @@ mod object_store_names_tests {
         }
 
         assert_eq!(names, cases.map(|(_, version)| vec![package(version)]));
+    }
+
+    #[tokio::test]
+    async fn an_upload_keeps_the_pinned_index_of_a_repository_with_an_encoded_name() {
+        let ctx = create_test_context_in_memory(|_| {});
+
+        let dist = "/deb/ci~run/dists/stable/InRelease";
+
+        upload(&ctx, "ci~run", "1.0", "?distribution=stable").await;
+
+        let live = send(&ctx.app, Method::GET, dist, "").await;
+
+        let pin = live.headers().get("content-location").unwrap();
+
+        let packages = pin
+            .to_str()
+            .unwrap()
+            .replace("InRelease", "main/binary-amd64/Packages");
+
+        upload(&ctx, "ci~run", "2.0", "?distribution=stable").await;
+
+        assert_eq!(indexed(&ctx, &packages).await, [package("1.0")]);
     }
 
     #[tokio::test]
