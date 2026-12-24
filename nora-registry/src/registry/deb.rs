@@ -30,7 +30,9 @@ use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::config::registry::RepoProxyEntry;
 use crate::config::{Config, UpstreamAuth};
 use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
-use crate::registry::transaction::{self, HostedRegistry, StagedPackage, TransactionId};
+use crate::registry::transaction::{
+    self, HostedRegistry, PackageRecord, StagedPackage, TransactionId,
+};
 use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
 use crate::registry_type::RegistryType;
 use crate::signing::RepoSigner;
@@ -73,6 +75,8 @@ pub(crate) struct Deb;
 impl HostedRegistry for Deb {
     const REGISTRY: RegistryType = RegistryType::Deb;
 
+    type Record = PkgRecord;
+
     fn enabled(config: &Config) -> bool {
         config.deb.enabled
     }
@@ -85,24 +89,16 @@ impl HostedRegistry for Deb {
         package_key(repo, path)
     }
 
+    fn sidecar_prefix(repo: &str) -> String {
+        sidecar_prefix(repo)
+    }
+
     fn sidecar_key(repo: &str, path: &str) -> String {
         sidecar_key(repo, path)
     }
 
     fn publish_lock_key(repo: &str) -> String {
         repo_publish_lock_key(repo)
-    }
-
-    async fn package_digests(
-        storage: &Storage,
-        repo: &str,
-    ) -> Result<BTreeMap<String, String>, String> {
-        let records = package_records(storage, repo).await?;
-
-        Ok(records
-            .into_iter()
-            .map(|record| (record.filename, record.sha256))
-            .collect())
     }
 
     async fn rebuild_index(
@@ -133,8 +129,12 @@ fn package_key(repo: &str, path: &str) -> String {
     format!("deb/{repo}/{path}")
 }
 
+fn sidecar_prefix(repo: &str) -> String {
+    format!("deb/{repo}/{META_DIR}/")
+}
+
 fn sidecar_key(repo: &str, path: &str) -> String {
-    format!("deb/{repo}/{META_DIR}/{path}.json")
+    format!("{}{path}.json", sidecar_prefix(repo))
 }
 
 fn release_key(repo: &str) -> String {
@@ -363,7 +363,7 @@ fn control_field<'a>(control: &'a str, name: &str) -> Option<&'a str> {
 /// Everything the Packages index needs for one package: the verbatim control
 /// paragraph plus the fields computed from the uploaded bytes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PkgRecord {
+pub(crate) struct PkgRecord {
     package: String,
     version: String,
     arch: String,
@@ -377,6 +377,20 @@ struct PkgRecord {
     sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     placement: Option<Placement>,
+}
+
+impl PackageRecord for PkgRecord {
+    fn path(&self) -> &str {
+        &self.filename
+    }
+
+    fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    fn copied_at(self, _now: u64) -> Self {
+        self
+    }
 }
 
 impl PkgRecord {
@@ -560,10 +574,6 @@ fn signed_release(
     Ok(out)
 }
 
-async fn package_records(storage: &Storage, repo: &str) -> Result<Vec<PkgRecord>, String> {
-    super::read_json_sidecars(storage, &format!("deb/{repo}/{META_DIR}/")).await
-}
-
 /// Rebuild all indexes for `repo` from control sidecars: the flat root layout
 /// for packages without a placement, and one `dists/{dist}/` tree per
 /// distribution for packages with one. Caller must hold the repo's publish
@@ -581,7 +591,8 @@ pub(crate) async fn regenerate_indexes(
 ) -> Result<(), String> {
     transaction::complete_committed::<Deb>(storage, repo).await?;
 
-    let mut pkgs = package_records(storage, repo).await?;
+    let mut pkgs: Vec<PkgRecord> =
+        super::read_json_sidecars(storage, &sidecar_prefix(repo)).await?;
     // Deterministic output: same package set → byte-identical indexes
     // (modulo the Release Date field).
     pkgs.sort_by(|a, b| {

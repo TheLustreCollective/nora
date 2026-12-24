@@ -22,7 +22,9 @@ use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::config::registry::RepoProxyEntry;
 use crate::config::{Config, UpstreamAuth};
 use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
-use crate::registry::transaction::{self, HostedRegistry, StagedPackage, TransactionId};
+use crate::registry::transaction::{
+    self, HostedRegistry, PackageRecord, StagedPackage, TransactionId,
+};
 use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
 use crate::registry_type::RegistryType;
 use crate::signing::RepoSigner;
@@ -66,6 +68,8 @@ pub(crate) struct Rpm;
 impl HostedRegistry for Rpm {
     const REGISTRY: RegistryType = RegistryType::Rpm;
 
+    type Record = PkgRecord;
+
     fn enabled(config: &Config) -> bool {
         config.rpm.enabled
     }
@@ -78,24 +82,16 @@ impl HostedRegistry for Rpm {
         package_key(repo, path)
     }
 
+    fn sidecar_prefix(repo: &str) -> String {
+        sidecar_prefix(repo)
+    }
+
     fn sidecar_key(repo: &str, path: &str) -> String {
         sidecar_key(repo, path)
     }
 
     fn publish_lock_key(repo: &str) -> String {
         repo_publish_lock_key(repo)
-    }
-
-    async fn package_digests(
-        storage: &Storage,
-        repo: &str,
-    ) -> Result<BTreeMap<String, String>, String> {
-        let records = package_records(storage, repo).await?;
-
-        Ok(records
-            .into_iter()
-            .map(|record| (record.href, record.pkgid))
-            .collect())
     }
 
     async fn rebuild_index(
@@ -177,8 +173,12 @@ fn package_key(repo: &str, path: &str) -> String {
     format!("rpm/{repo}/{path}")
 }
 
+fn sidecar_prefix(repo: &str) -> String {
+    format!("rpm/{repo}/{META_DIR}/")
+}
+
 fn sidecar_key(repo: &str, path: &str) -> String {
-    format!("rpm/{repo}/{META_DIR}/{path}.json")
+    format!("{}{path}.json", sidecar_prefix(repo))
 }
 
 fn repomd_key(repo: &str) -> String {
@@ -263,7 +263,7 @@ struct ChangelogRecord {
 /// Everything primary/filelists/other.xml need for one package. Written at
 /// upload; a repodata rebuild only lists and reads these JSON sidecars.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PkgRecord {
+pub(crate) struct PkgRecord {
     name: String,
     epoch: u32,
     version: String,
@@ -294,6 +294,23 @@ struct PkgRecord {
     obsoletes: Vec<DepRecord>,
     files: Vec<FileRecord>,
     changelogs: Vec<ChangelogRecord>,
+}
+
+impl PackageRecord for PkgRecord {
+    fn path(&self) -> &str {
+        &self.href
+    }
+
+    fn sha256(&self) -> &str {
+        &self.pkgid
+    }
+
+    fn copied_at(self, now: u64) -> Self {
+        Self {
+            file_time: now,
+            ..self
+        }
+    }
 }
 
 fn dep_records(deps: Vec<rpm::Dependency>, drop_rpmlib: bool) -> Vec<DepRecord> {
@@ -709,10 +726,6 @@ fn generate_repomd_xml(files: &[RepodataFile], revision: u64) -> String {
     out
 }
 
-async fn package_records(storage: &Storage, repo: &str) -> Result<Vec<PkgRecord>, String> {
-    super::read_json_sidecars(storage, &format!("rpm/{repo}/{META_DIR}/")).await
-}
-
 /// Rebuild the full repodata for `repo` from metadata sidecars. Caller must
 /// hold the repo's publish lock. Fail-closed: any error aborts the rebuild
 /// (and the surrounding publish) rather than writing a truncated repo —
@@ -727,7 +740,8 @@ pub(crate) async fn regenerate_repodata(
 ) -> Result<(), String> {
     transaction::complete_committed::<Rpm>(storage, repo).await?;
 
-    let mut pkgs = package_records(storage, repo).await?;
+    let mut pkgs: Vec<PkgRecord> =
+        super::read_json_sidecars(storage, &sidecar_prefix(repo)).await?;
     // Deterministic output: same package set → byte-identical repodata.
     pkgs.sort_by(|a, b| {
         (&a.name, a.epoch, &a.version, &a.release, &a.arch)

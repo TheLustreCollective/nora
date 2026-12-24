@@ -16,6 +16,7 @@ use crate::{
     audit::AuditMode,
     auth::NamespaceAuthority,
     backup::{create_backup, restore_backup},
+    cache_ttl,
     config::{registry::RepoProxyEntry, RetentionRule, ScopeEnforcement},
     registry::{deb::Deb, rpm::Rpm},
     retention::{hosted, run_retention, RetentionResult, SKIPPED_EXAMPLES},
@@ -289,6 +290,33 @@ impl Repo {
         }
     }
 
+    async fn record(&self, name: &str) -> serde_json::Value {
+        let (_, sidecar) = self.kind.sidecar(name);
+
+        let record = self.ctx.state.storage.get(&self.live_key(&sidecar)).await;
+
+        serde_json::from_slice(&record.unwrap()).unwrap()
+    }
+
+    async fn record_date(&self, name: &str) -> u64 {
+        let (_, sidecar) = self.kind.sidecar(name);
+
+        let record = self.ctx.state.storage.stat(&self.live_key(&sidecar)).await;
+
+        record.unwrap().modified
+    }
+
+    fn age_the_record(&self, name: &str) {
+        let (_, sidecar) = self.kind.sidecar(name);
+
+        File::options()
+            .write(true)
+            .open(self.ctx._tempdir.path().join(self.live_key(&sidecar)))
+            .unwrap()
+            .set_modified(UNIX_EPOCH)
+            .unwrap();
+    }
+
     async fn stored(&self) -> Vec<(String, Bytes)> {
         let storage = &self.ctx.state.storage;
 
@@ -544,10 +572,13 @@ on_each_registry! {
     a_copy_onto_a_package_with_no_sidecar_is_409,
     a_copy_onto_other_bytes_of_a_stopped_commit_is_409,
     a_copy_does_not_change_the_source,
+    a_copy_writes_new_records_and_keeps_the_dates_of_the_source,
+    a_copy_keeps_the_record_of_a_present_package,
+    a_copy_replaces_other_bytes_that_the_transaction_holds,
     a_copy_of_many_packages_rebuilds_the_index_one_time,
     a_repeated_copy_answers_the_same_after_the_source_is_gone,
     a_copy_that_stopped_between_two_packages_is_completed,
-    a_repeated_copy_does_not_copy_a_staged_package_again,
+    a_repeated_copy_writes_only_what_the_transaction_does_not_hold,
     a_copy_that_stopped_after_its_marker_is_completed,
     a_copy_of_a_package_that_left_the_source_changes_nothing,
     a_copy_of_a_package_that_changes_in_the_source_changes_nothing,
@@ -1396,6 +1427,74 @@ async fn a_copy_does_not_change_the_source(kind: Kind) {
     assert!(source.stored().await == before);
 }
 
+async fn a_copy_writes_new_records_and_keeps_the_dates_of_the_source(kind: Kind) {
+    let repo = Repo::new(kind);
+
+    let source = repo.source(&["a"]).await;
+
+    source.age_the_record("a");
+
+    let start = cache_ttl::now_unix();
+
+    repo.copy_from("staging").await;
+
+    assert_eq!(
+        (
+            source.record_date("a").await,
+            repo.record_date("a").await >= start
+        ),
+        (0, true)
+    );
+}
+
+async fn a_copy_keeps_the_record_of_a_present_package(kind: Kind) {
+    let repo = Repo::new(kind);
+
+    let body = kind.body("a", "1.0");
+
+    repo.upload_body("a", &body).await;
+
+    repo.source(&["b"]).await.upload_body("a", &body).await;
+
+    repo.age_the_record("a");
+
+    let before = repo.record("a").await;
+
+    repo.copy_from("staging").await;
+
+    assert_eq!(
+        (repo.record_date("a").await, repo.record("a").await),
+        (0, before)
+    );
+}
+
+async fn a_copy_replaces_other_bytes_that_the_transaction_holds(kind: Kind) {
+    let repo = Repo::new(kind);
+
+    repo.open(ID).await;
+
+    repo.stage_body(ID, "a", &kind.body("a", "2.0")).await;
+
+    let source = repo.source(&["a"]).await;
+
+    repo.copy_from("staging").await;
+
+    let digest = |record: serde_json::Value| match kind {
+        Kind::Rpm => record["pkgid"].clone(),
+        Kind::Deb => record["sha256"].clone(),
+    };
+
+    assert!(
+        (
+            digest(repo.record("a").await),
+            body_bytes(repo.get("a").await).await
+        ) == (
+            digest(source.record("a").await),
+            body_bytes(source.get("a").await).await
+        )
+    );
+}
+
 async fn a_copy_of_many_packages_rebuilds_the_index_one_time(kind: Kind) {
     let dir = tempfile::tempdir().unwrap();
 
@@ -1461,7 +1560,7 @@ async fn a_copy_that_stopped_between_two_packages_is_completed(kind: Kind) {
     );
 }
 
-async fn a_repeated_copy_does_not_copy_a_staged_package_again(kind: Kind) {
+async fn a_repeated_copy_writes_only_what_the_transaction_does_not_hold(kind: Kind) {
     let dir = tempfile::tempdir().unwrap();
 
     let (storage, probe) = mutation_probe(dir.path().to_str().unwrap());
@@ -1472,8 +1571,11 @@ async fn a_repeated_copy_does_not_copy_a_staged_package_again(kind: Kind) {
 
     repo.open(ID).await;
 
-    repo.stage_by_hand(&source, &[kind.sidecar("a"), kind.staged("a")])
-        .await;
+    repo.stage_by_hand(
+        &source,
+        &[kind.sidecar("a"), kind.staged("a"), kind.sidecar("b")],
+    )
+    .await;
 
     probe.forget_mutations().await;
 
@@ -1483,14 +1585,13 @@ async fn a_repeated_copy_does_not_copy_a_staged_package_again(kind: Kind) {
         .mutations()
         .await
         .into_iter()
-        .filter(|(change, key)| *change == "copy" && key.starts_with(PREFIX))
+        .filter(|(change, key)| {
+            *change != "delete" && key.starts_with(PREFIX) && key.contains("/pool/")
+        })
         .map(|(_, key)| key)
         .collect();
 
-    assert_eq!(
-        staged,
-        [kind.sidecar("b"), kind.staged("b")].map(|(file, _)| repo.transaction_key(ID, &file))
-    );
+    assert_eq!(staged, [repo.transaction_key(ID, &kind.staged("b").0)]);
 }
 
 async fn a_copy_that_stopped_after_its_marker_is_completed(kind: Kind) {
@@ -1672,6 +1773,38 @@ async fn a_copy_writes_one_audit_entry(kind: Kind) {
         entries,
         [["copy", "myrepo/build-42", "staging: 2 copied, 0 present"]]
     );
+}
+
+#[tokio::test]
+async fn a_copied_rpm_record_has_the_time_of_the_copy_and_the_source_keeps_its_own() {
+    let repo = Repo::new(Kind::Rpm);
+
+    let source = repo.source(&["a"]).await;
+
+    let mut old = source.record("a").await;
+
+    old["file_time"] = 1.into();
+
+    let (_, sidecar) = Kind::Rpm.sidecar("a");
+
+    source
+        .ctx
+        .state
+        .storage
+        .put(
+            &source.live_key(&sidecar),
+            &serde_json::to_vec(&old).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let start = cache_ttl::now_unix();
+
+    repo.copy_from("staging").await;
+
+    let copied = repo.record("a").await["file_time"].as_u64().unwrap();
+
+    assert_eq!((source.record("a").await, copied >= start), (old, true));
 }
 
 #[tokio::test]

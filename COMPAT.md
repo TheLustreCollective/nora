@@ -574,8 +574,8 @@ curl -f -u user:pass -X POST -H 'X-Nora-Copy-Source: staging' -H 'X-Nora-Transac
   `[deb.proxies]` is `409`.
 - The caller needs the right to upload to the target. NORA has no read right for one repo, so each
   caller that can write can name each source.
-- Retention counts the age of a copied rpm from its first upload, not from the copy. On local
-  storage, a copy makes the packages of a deb source as new as the copy for retention.
+- Retention counts the age of a copied package from the copy. A package that `release` had already
+  keeps its age, and the copy does not change the dates of the source records.
 
 Removal of an empty repo. Retention deletes packages and rebuilds the index, so a repo whose last
 package is gone stays as an empty one. A rule with `remove_empty = true` removes it:

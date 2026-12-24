@@ -11,15 +11,16 @@ use axum::{
     Extension, Json, Router,
 };
 use futures::{StreamExt, TryStreamExt};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::{
     activity_log::{ActionType, ActivityEntry},
     audit::AuditEntry,
     auth::{audit_actor, enforce_namespace_scope, AuthenticatedUser, NamespaceAuthority},
+    cache_ttl,
     config::{registry::RepoProxyEntry, Config},
     datetime::now_unix,
-    registry::{keys_as_read, proxied_repo_conflict, SIDECAR_READ_CONCURRENCY},
+    registry::{keys_as_read, proxied_repo_conflict, read_json_sidecars, SIDECAR_READ_CONCURRENCY},
     registry_type::RegistryType,
     signing::RepoSigner,
     storage::{FileMeta, Storage, StorageError},
@@ -37,8 +38,20 @@ const OPEN_SECS: i64 = 24 * 60 * 60;
 
 const REMEMBERED_SECS: i64 = 30 * 24 * 60 * 60;
 
+pub(crate) trait PackageRecord:
+    Serialize + DeserializeOwned + Send + Sync + 'static
+{
+    fn path(&self) -> &str;
+
+    fn sha256(&self) -> &str;
+
+    fn copied_at(self, now: u64) -> Self;
+}
+
 pub(crate) trait HostedRegistry: Send + Sync + 'static {
     const REGISTRY: RegistryType;
+
+    type Record: PackageRecord;
 
     fn enabled(config: &Config) -> bool;
 
@@ -46,14 +59,11 @@ pub(crate) trait HostedRegistry: Send + Sync + 'static {
 
     fn package_key(repo: &str, path: &str) -> String;
 
+    fn sidecar_prefix(repo: &str) -> String;
+
     fn sidecar_key(repo: &str, path: &str) -> String;
 
     fn publish_lock_key(repo: &str) -> String;
-
-    fn package_digests(
-        storage: &Storage,
-        repo: &str,
-    ) -> impl Future<Output = Result<BTreeMap<String, String>, String>> + Send;
 
     fn rebuild_index(
         storage: &Storage,
@@ -409,9 +419,10 @@ impl<'a> Transaction<'a> {
             ) => return self.commit::<R>(state, repo, audit).await,
         }
 
-        let packages = R::package_digests(self.storage, source).await?;
+        let records: Vec<R::Record> =
+            read_json_sidecars(self.storage, &R::sidecar_prefix(source)).await?;
 
-        if packages.is_empty() {
+        if records.is_empty() {
             return Ok((StatusCode::NOT_FOUND, "No such repository").into_response());
         }
 
@@ -419,15 +430,21 @@ impl<'a> Transaction<'a> {
 
         let live = live_keys::<R>(self.storage, repo).await?;
 
-        let published = R::package_digests(self.storage, repo).await?;
+        let published: Vec<R::Record> =
+            read_json_sidecars(self.storage, &R::sidecar_prefix(repo)).await?;
 
-        let (present, missing): (BTreeMap<_, _>, BTreeMap<_, _>) = packages
+        let published: BTreeMap<&str, &str> = published
+            .iter()
+            .map(|record| (record.path(), record.sha256()))
+            .collect();
+
+        let (present, missing): (Vec<_>, Vec<_>) = records
             .into_iter()
-            .partition(|(path, _)| live.contains(&R::package_key(repo, path)));
+            .partition(|record| live.contains(&R::package_key(repo, record.path())));
 
         if present
             .iter()
-            .any(|(path, sha256)| published.get(path) != Some(sha256))
+            .any(|record| published.get(record.path()) != Some(&record.sha256()))
         {
             self.abort().await?;
 
@@ -445,8 +462,10 @@ impl<'a> Transaction<'a> {
             present: Some(present.len()),
         };
 
+        let now = cache_ttl::now_unix();
+
         futures::stream::iter(missing)
-            .map(|(path, sha256)| async move { self.stage_copy::<R>(source, &path, &sha256).await })
+            .map(|record| self.stage_copy::<R>(source, record, now))
             .buffer_unordered(SIDECAR_READ_CONCURRENCY)
             .try_collect::<()>()
             .await?;
@@ -466,29 +485,41 @@ impl<'a> Transaction<'a> {
     async fn stage_copy<R: HostedRegistry>(
         &self,
         source: &str,
-        path: &str,
-        sha256: &str,
+        record: R::Record,
+        now: u64,
     ) -> Result<(), String> {
-        let staged = self.package_key(path);
+        let path = record.path().to_string();
 
-        if self.storage.pin(&staged).await.as_deref() == Some(sha256) {
+        let sha256 = record.sha256().to_string();
+
+        if !self.holds_record::<R>(&path, &sha256).await {
+            let sidecar = serde_json::to_vec(&record.copied_at(now))
+                .map_err(|e| format!("serialize record of {path}: {e}"))?;
+
+            put(self.storage, &self.sidecar_key(&path), &sidecar).await?;
+        }
+
+        let staged = self.package_key(&path);
+
+        if self.storage.pin(&staged).await.as_ref() == Some(&sha256) {
             return Ok(());
         }
 
-        copy(
-            self.storage,
-            &R::sidecar_key(source, path),
-            &self.sidecar_key(path),
-        )
-        .await?;
-
-        copy(self.storage, &R::package_key(source, path), &staged).await?;
+        copy(self.storage, &R::package_key(source, &path), &staged).await?;
 
         match self.storage.pin(&staged).await {
             Some(copied) if copied != sha256 => {
                 Err(format!("{path} changed in {source} during the copy"))
             }
             Some(_) | None => Ok(()),
+        }
+    }
+
+    async fn holds_record<R: HostedRegistry>(&self, path: &str, sha256: &str) -> bool {
+        match self.storage.get(&self.sidecar_key(path)).await {
+            Ok(sidecar) => serde_json::from_slice::<R::Record>(&sidecar)
+                .is_ok_and(|record| record.sha256() == sha256),
+            Err(_) => false,
         }
     }
 
