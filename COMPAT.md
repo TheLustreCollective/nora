@@ -460,6 +460,7 @@ upstream's signatures) is served verbatim within `rpm.metadata_ttl` seconds
 | Reconcile (`POST {repo}/-/reindex`) | Full | Heals out-of-band storage changes: drops orphan metadata, adopts added packages, rebuilds + re-signs repodata |
 | Upstream proxy | Full | Per-repo pull-through via `[rpm.proxies]`; digest quarantine via `[curation.rpm]`. A package is never held in memory to read or serve it: a missing one is downloaded whole to a temp file, stored, then streamed from storage with its pin checked, and parallel requests for it share one download. A package above `rpm.max_file_size` is 413 and not stored; a package the store refuses to write is served from the downloaded file. If the temp file cannot be created, the package is streamed from the upstream and not stored, and the stream breaks off at `rpm.max_file_size`; with digest quarantine on, that request is 500 |
 | Offline mirror | Full | `nora mirror rpm --repo <name> [--arch x86_64,noarch]` warms the full package set |
+| Removal of an empty repo | Full | Hosted repos only, off by default: a retention rule with `remove_empty = true`. See below |
 | Pinned repo state | Full | `/rpm/{repo}/@sha256:{digest}/` serves the repo as it was when NORA served the `repomd.xml` with that sha256, for a proxied and a hosted repo. See below |
 | sqlite metadata (`*_db`) | — | XML metadata only (all modern dnf/yum versions) |
 | Delta RPMs (`prestodelta`) | — | Not generated |
@@ -504,7 +505,33 @@ Every other path under the pin is the answer of the same path without it.
   package is the current one: a package deleted or replaced since is `404` or the new bytes.
 - Hosted repo: a state is kept when a client reads its `repomd.xml` with `GET`. A state that
   nobody read has no pin. The first read of a state waits for a publish of the repo in progress.
+- Hosted repo: a retention rule with `remove_empty = true` removes the pins with the repo.
 - An upload or a delete whose path starts with `@sha256:` is `400`.
+
+Removal of an empty repo. Retention deletes packages and rebuilds the index, so a repo whose last
+package is gone stays as an empty one. A rule with `remove_empty = true` removes it:
+
+```toml
+[[retention.rules]]
+registry = "rpm"
+name_glob = "ci-run-*"
+older_than_days = 7
+remove_empty = true
+```
+
+- Each retention run removes every hosted repo that has no package file and no package metadata in
+  storage: the index, its signature and the kept `repomd.xml` copies with their repodata files. The
+  repo is `404` from then on, and so is each pin of it. It does not matter when or how the repo
+  became empty.
+- An empty repo has no package for a rule to match, so the first rule for the registry (or `*`)
+  whose `name_glob` matches `{repo}/`, or that has no `name_glob`, decides: `myrepo/*` and
+  `ci-run-*` match, `myrepo/x86_64/*` does not. If that rule has no `remove_empty`, the repo stays.
+- A repo in `[rpm.proxies]` is never removed. A repo with a package that has no metadata yet (added
+  directly to storage, see Reconcile) stays.
+- The next upload to the same name makes the repo again.
+- `nora retention-plan` and a run with `retention.dry_run = true` name the repos and remove nothing.
+- `remove_empty` applies to rpm and deb. On a rule for another registry it does nothing, and NORA
+  warns about it at startup.
 
 Publish: `curl -u user:pass -T pkg.rpm http://nora:4000/rpm/myrepo/pkg.rpm`
 
@@ -559,6 +586,7 @@ InRelease/Release.gpg) are served verbatim within `deb.metadata_ttl` seconds
 | Translations / Contents indexes | — | Not generated (proxied repos pass them through) |
 | Upstream proxy | Full | Per-repo pull-through via `[deb.proxies]`; digest quarantine via `[curation.deb]`. A package is never held in memory to read or serve it: a missing one is downloaded whole to a temp file, stored, then streamed from storage with its pin checked, and parallel requests for it share one download. A package above `deb.max_file_size` is 413 and not stored; a package the store refuses to write is served from the downloaded file. If the temp file cannot be created, the package is streamed from the upstream and not stored, and the stream breaks off at `deb.max_file_size`; with digest quarantine on, that request is 500 |
 | Offline mirror | Full | `nora mirror deb --repo <name> [--dist <dist>] [--component main] [--arch amd64]` warms the full package set |
+| Removal of an empty repo | Full | Hosted repos only, off by default: a retention rule with `remove_empty = true` and `registry = "deb"` removes the indexes, the signatures and the kept `InRelease` copies with their by-hash files. The rules are those of [RPM](#rpm-yumdnf); a repo in `[deb.proxies]` is never removed |
 | Pinned repo state | Full | `/deb/{repo}/@sha256:{digest}/` serves the repo as it was when NORA served the `InRelease` with that sha256, for a proxied and a signed hosted repo. See below |
 
 Pinned repo state. Each `InRelease` NORA serves to a `GET` is kept by its sha256 and its
@@ -611,6 +639,7 @@ fetches nothing. Limits:
 - Hosted repo: a state is kept when a client reads its `InRelease` with `GET`. A state that
   nobody read has no pin. The first read of a state waits for a publish of the repo in progress.
 - An unsigned hosted repo (`signing.enabled = false`) has no `InRelease`, so it has no pin.
+- Hosted repo: a retention rule with `remove_empty = true` removes the pins with the repo.
 - An upload or a delete whose path starts with `@sha256:` is `400`.
 
 Publish (flat): `curl -u user:pass -T pkg.deb http://nora:4000/deb/myrepo/pkg.deb`
