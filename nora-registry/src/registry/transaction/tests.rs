@@ -244,11 +244,11 @@ impl Repo {
         body_bytes(self.call(Method::POST, "-/reindex").await).await
     }
 
-    async fn retain(&self, keep_last: Option<u32>) -> RetentionResult {
+    async fn retain_none(&self, name_glob: Option<&str>) -> RetentionResult {
         let rule = RetentionRule {
             registry: self.kind.registry().to_string(),
-            name_glob: None,
-            keep_last,
+            name_glob: name_glob.map(str::to_string),
+            keep_last: Some(0),
             older_than_days: None,
             include_tags: Vec::new(),
             exclude_tags: Vec::new(),
@@ -392,6 +392,7 @@ on_each_registry! {
     a_commit_that_stopped_between_a_sidecar_and_its_package_is_completed,
     a_commit_that_stopped_before_it_dropped_the_staged_pair_is_completed,
     a_delete_after_a_stopped_commit_removes_the_package,
+    a_retention_run_after_a_stopped_commit_removes_the_package,
     a_reindex_completes_a_stopped_commit_before_it_reconciles,
     a_transaction_expires_a_day_after_its_last_change,
     an_expired_id_answers_410,
@@ -797,6 +798,22 @@ async fn a_delete_after_a_stopped_commit_removes_the_package(kind: Kind) {
     );
 }
 
+async fn a_retention_run_after_a_stopped_commit_removes_the_package(kind: Kind) {
+    let repo = Repo::new(kind);
+
+    repo.stopped_commit(ID, &["a", "b"]).await;
+
+    repo.copy_staged_to_live(&[kind.sidecar("a"), kind.staged("a")])
+        .await;
+
+    repo.retain_none(Some("myrepo/*/a")).await;
+
+    assert_eq!(
+        (repo.get("a").await.status(), repo.indexed().await),
+        (StatusCode::NOT_FOUND, kind.paths(&["b"]))
+    );
+}
+
 async fn a_reindex_completes_a_stopped_commit_before_it_reconciles(kind: Kind) {
     let repo = Repo::new(kind);
 
@@ -946,7 +963,7 @@ async fn retention_does_not_plan_a_staged_package(kind: Kind) {
 
     repo.staged(ID, &["a"]).await;
 
-    assert_eq!(repo.retain(Some(0)).await.planned, 0);
+    assert_eq!(repo.retain_none(None).await.planned, 0);
 }
 
 async fn a_staged_package_does_not_keep_an_empty_repository(kind: Kind) {
@@ -957,7 +974,7 @@ async fn a_staged_package_does_not_keep_an_empty_repository(kind: Kind) {
     repo.staged(ID, &["b"]).await;
 
     assert_eq!(
-        repo.retain(Some(0)).await.empty_repositories,
+        repo.retain_none(None).await.empty_repositories,
         [format!("{}:myrepo", kind.registry())]
     );
 }

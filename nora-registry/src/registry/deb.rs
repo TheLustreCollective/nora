@@ -68,7 +68,7 @@ pub fn routes() -> Router<AppState> {
         .merge(transaction::routes::<Deb>())
 }
 
-pub(super) struct Deb;
+pub(crate) struct Deb;
 
 impl HostedRegistry for Deb {
     const REGISTRY: RegistryType = RegistryType::Deb;

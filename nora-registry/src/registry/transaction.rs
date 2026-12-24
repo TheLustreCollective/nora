@@ -35,7 +35,7 @@ const OPEN_SECS: i64 = 24 * 60 * 60;
 
 const REMEMBERED_SECS: i64 = 30 * 24 * 60 * 60;
 
-pub(super) trait HostedRegistry: Send + Sync + 'static {
+pub(crate) trait HostedRegistry: Send + Sync + 'static {
     const REGISTRY: RegistryType;
 
     fn enabled(config: &Config) -> bool;
@@ -490,7 +490,7 @@ fn expired() -> Response {
     (StatusCode::GONE, "Transaction is expired").into_response()
 }
 
-pub(super) async fn complete_committed<R: HostedRegistry>(
+pub(crate) async fn complete_committed<R: HostedRegistry>(
     storage: &Storage,
     repo: &str,
 ) -> Result<(), String> {

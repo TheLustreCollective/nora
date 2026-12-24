@@ -18,6 +18,7 @@ use prometheus::{
 use tracing::info;
 
 use crate::config::{RepoProxyEntry, RetentionRule};
+use crate::registry::transaction::{complete_committed, HostedRegistry};
 use crate::storage::Storage;
 use crate::validation::ends_with_ci;
 use crate::PublishLocks;
@@ -1184,6 +1185,38 @@ pub(crate) fn hosted(rules: &[RetentionRule], dry_run: bool) -> RetentionRun<'_>
     }
 }
 
+async fn complete_commits(
+    storage: &Storage,
+    publish_locks: &PublishLocks,
+    repository: &str,
+) -> bool {
+    let completed = if let Some(repo) = repository.strip_prefix("rpm:") {
+        complete_commits_of::<crate::registry::rpm::Rpm>(storage, publish_locks, repo).await
+    } else if let Some(repo) = repository.strip_prefix("deb:") {
+        complete_commits_of::<crate::registry::deb::Deb>(storage, publish_locks, repo).await
+    } else {
+        Ok(())
+    };
+
+    if let Err(e) = &completed {
+        tracing::error!(repository = %repository, error = %e, "retention: committed transaction not completed — nothing of the repository deleted, the next run tries again");
+    }
+
+    completed.is_ok()
+}
+
+async fn complete_commits_of<R: HostedRegistry>(
+    storage: &Storage,
+    publish_locks: &PublishLocks,
+    repo: &str,
+) -> Result<(), String> {
+    let lock = crate::acquire_publish_lock(publish_locks, &R::publish_lock_key(repo));
+
+    let _guard = lock.lock().await;
+
+    complete_committed::<R>(storage, repo).await
+}
+
 /// Run retention across all registries.
 ///
 /// `publish_locks` serializes deletions with concurrent publish operations
@@ -1277,6 +1310,8 @@ pub async fn run_retention(
         std::collections::BTreeMap::new();
     let mut regen: std::collections::BTreeSet<(&'static str, String)> =
         std::collections::BTreeSet::new();
+    let mut commits_completed: std::collections::BTreeMap<String, bool> =
+        std::collections::BTreeMap::new();
 
     for (group_name, versions) in all_groups {
         // Find matching rule for this group
@@ -1292,6 +1327,25 @@ pub async fn run_retention(
         }
 
         if !dry_run {
+            let repository = group_name
+                .split_once('/')
+                .map_or(group_name.as_str(), |(repository, _)| repository);
+
+            let completed = match commits_completed.get(repository) {
+                Some(completed) => *completed,
+                None => {
+                    let completed = complete_commits(storage, publish_locks, repository).await;
+
+                    commits_completed.insert(repository.to_string(), completed);
+
+                    completed
+                }
+            };
+
+            if !completed {
+                continue;
+            }
+
             // Only the plans carried out are deleted versions: one whose version changed
             // since it was planned is kept, and reported nowhere as deleted.
             let mut deleted = Vec::with_capacity(plans.len());

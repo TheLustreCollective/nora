@@ -61,7 +61,7 @@ pub fn routes() -> Router<AppState> {
         .merge(transaction::routes::<Rpm>())
 }
 
-pub(super) struct Rpm;
+pub(crate) struct Rpm;
 
 impl HostedRegistry for Rpm {
     const REGISTRY: RegistryType = RegistryType::Rpm;
