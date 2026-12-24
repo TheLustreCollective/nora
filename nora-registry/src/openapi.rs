@@ -837,7 +837,7 @@ pub async fn go_module_zip() {}
         (status = 206, description = "Byte range of the file, with the same ETag and X-Nora-Meta-{key} headers"),
         (status = 304, description = "If-None-Match matches the ETag"),
         (status = 400, description = "Invalid input", body = ErrorResponse),
-        (status = 404, description = "File not found (here, or at the upstream of a `[raw.proxies]` prefix, which removes a stored copy)"),
+        (status = 404, description = "File not found here, or at the upstream of a `[raw.proxies]` prefix; a stored copy is removed only with `revalidate = true` on the prefix, and only when NORA downloaded it"),
         (status = 413, description = "Upstream file larger than raw.max_file_size; not stored"),
         (status = 429, description = "Rate limit exceeded, by NORA or by the upstream. Retry-After header indicates wait time"),
         (status = 502, description = "The upstream of a `[raw.proxies]` prefix failed, or serves a file whose sha-256 differs from the one recorded at its first download"),
