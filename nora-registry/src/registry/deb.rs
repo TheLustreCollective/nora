@@ -1547,6 +1547,11 @@ async fn delete_package(
     let lock = state.publish_lock(&repo_publish_lock_key(&repo));
     let _guard = lock.lock().await;
 
+    if let Err(e) = transaction::complete_committed::<Deb>(&state.storage, &repo).await {
+        tracing::error!(error = %e, repo = %repo, "deb delete: committed transaction not completed");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+
     match state.storage.delete(&key).await {
         Ok(()) => {}
         Err(crate::storage::StorageError::NotFound) => {

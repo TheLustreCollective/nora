@@ -391,6 +391,7 @@ on_each_registry! {
     a_second_commit_completes_a_commit_that_stopped_before_its_index_rebuild,
     a_commit_that_stopped_between_a_sidecar_and_its_package_is_completed,
     a_commit_that_stopped_before_it_dropped_the_staged_pair_is_completed,
+    a_delete_after_a_stopped_commit_removes_the_package,
     a_reindex_completes_a_stopped_commit_before_it_reconciles,
     a_transaction_expires_a_day_after_its_last_change,
     an_expired_id_answers_410,
@@ -774,6 +775,26 @@ async fn a_commit_that_stopped_before_it_dropped_the_staged_pair_is_completed(ki
     repo.upload("b").await;
 
     assert_eq!(repo.indexed().await, kind.paths(&["a", "b"]));
+}
+
+async fn a_delete_after_a_stopped_commit_removes_the_package(kind: Kind) {
+    let repo = Repo::new(kind);
+
+    repo.stopped_commit(ID, &["a", "b"]).await;
+
+    repo.copy_staged_to_live(&[kind.sidecar("a"), kind.staged("a")])
+        .await;
+
+    let deleted = repo.call(Method::DELETE, &kind.path("a")).await.status();
+
+    assert_eq!(
+        (deleted, repo.get("a").await.status(), repo.indexed().await),
+        (
+            StatusCode::NO_CONTENT,
+            StatusCode::NOT_FOUND,
+            kind.paths(&["b"])
+        )
+    );
 }
 
 async fn a_reindex_completes_a_stopped_commit_before_it_reconciles(kind: Kind) {
