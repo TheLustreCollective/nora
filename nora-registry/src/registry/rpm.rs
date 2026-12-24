@@ -697,6 +697,10 @@ fn generate_repomd_xml(files: &[RepodataFile], revision: u64) -> String {
     out
 }
 
+async fn package_records(storage: &Storage, repo: &str) -> Result<Vec<PkgRecord>, String> {
+    super::read_json_sidecars(storage, &format!("rpm/{repo}/{META_DIR}/")).await
+}
+
 /// Rebuild the full repodata for `repo` from metadata sidecars. Caller must
 /// hold the repo's publish lock. Fail-closed: any error aborts the rebuild
 /// (and the surrounding publish) rather than writing a truncated repo —
@@ -711,8 +715,7 @@ pub(crate) async fn regenerate_repodata(
 ) -> Result<(), String> {
     transaction::complete_committed::<Rpm>(storage, repo).await?;
 
-    let meta_prefix = format!("rpm/{repo}/{META_DIR}/");
-    let mut pkgs: Vec<PkgRecord> = super::read_json_sidecars(storage, &meta_prefix).await?;
+    let mut pkgs = package_records(storage, repo).await?;
     // Deterministic output: same package set → byte-identical repodata.
     pkgs.sort_by(|a, b| {
         (&a.name, a.epoch, &a.version, &a.release, &a.arch)

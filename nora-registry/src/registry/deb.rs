@@ -548,6 +548,10 @@ fn signed_release(
     Ok(out)
 }
 
+async fn package_records(storage: &Storage, repo: &str) -> Result<Vec<PkgRecord>, String> {
+    super::read_json_sidecars(storage, &format!("deb/{repo}/{META_DIR}/")).await
+}
+
 /// Rebuild all indexes for `repo` from control sidecars: the flat root layout
 /// for packages without a placement, and one `dists/{dist}/` tree per
 /// distribution for packages with one. Caller must hold the repo's publish
@@ -565,8 +569,7 @@ pub(crate) async fn regenerate_indexes(
 ) -> Result<(), String> {
     transaction::complete_committed::<Deb>(storage, repo).await?;
 
-    let meta_prefix = format!("deb/{repo}/{META_DIR}/");
-    let mut pkgs: Vec<PkgRecord> = super::read_json_sidecars(storage, &meta_prefix).await?;
+    let mut pkgs = package_records(storage, repo).await?;
     // Deterministic output: same package set → byte-identical indexes
     // (modulo the Release Date field).
     pkgs.sort_by(|a, b| {
