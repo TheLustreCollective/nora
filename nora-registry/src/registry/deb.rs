@@ -128,6 +128,11 @@ fn validate_package_path(repo: &str, path: &str) -> Result<(), &'static str> {
     if !matches!(RepoPath::parse(path), Some(RepoPath::Live(_))) {
         return Err("@sha256: names a pinned repo state");
     }
+
+    if path.starts_with("-/") {
+        return Err("-/ is reserved for repository operations");
+    }
+
     Ok(())
 }
 
@@ -2112,6 +2117,21 @@ mod integration_tests {
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{control:?}");
         }
         assert!(ctx.state.storage.list("deb/").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_upload_below_the_reserved_dash_segment_is_refused() {
+        let ctx = create_test_context();
+
+        let resp = send(
+            &ctx.app,
+            Method::PUT,
+            "/deb/myrepo/-/x.deb",
+            build_test_deb("x", "1.0"),
+        )
+        .await;
+
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
