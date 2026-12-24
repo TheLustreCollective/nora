@@ -200,6 +200,7 @@ fn the_logs_and_metadata_nora_writes_keep_their_json() {
         artifact_count: 2,
         total_bytes: 10,
         storage_backend: "local".to_string(),
+        annotations: std::collections::BTreeMap::new(),
     };
     assert_eq!(
         serde_json::to_string(&backup).unwrap(),
@@ -265,7 +266,7 @@ fn the_openapi_document_is_unchanged() {
     let json = api.to_json().unwrap();
     assert_eq!(
         hex::encode(sha2::Sha256::digest(json.as_bytes())),
-        "f9020be4c52fab925ce12e9a6676397ac4345878d4c998cab26bf31eedb66f1f",
+        "410f9b0f414d2c448e9f8226381a9030c789c75078be90ae34acff7f2eb8f06c",
         "the served /api-docs/openapi.json changed"
     );
 }
