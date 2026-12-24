@@ -836,7 +836,7 @@ pub async fn go_module_zip() {}
         ("path" = String, Path, description = "File path (e.g., 'myproject/config.yaml')")
     ),
     responses(
-        (status = 200, description = "File content; under a `[raw.proxies]` prefix, fetched from the upstream on the first request and stored, then checked with the upstream on each read (the stored copy with `x-nora-stale: true` while the upstream fails)", headers(
+        (status = 200, description = "File content; under a `[raw.proxies]` prefix, fetched from the upstream on the first request and stored, then served from the stored copy; with `revalidate = true` on the prefix, the stored copy is checked with the upstream on each read (and served with `x-nora-stale: true` while the upstream fails)", headers(
             ("ETag" = String, description = "Quoted SHA-256 of the file, when it has an integrity pin"),
             ("X-Nora-Meta-{key}" = String, description = "One header per annotation stored with the file")
         )),
