@@ -3454,11 +3454,7 @@ mod repodata_proxy_tests {
             storage,
             &locks,
             None,
-            crate::retention::RetentionRun {
-                rules: &rules,
-                dry_run: false,
-                raw_proxies: &std::collections::BTreeMap::new(),
-            },
+            crate::retention::hosted(&rules, false),
         )
         .await;
 
@@ -4060,11 +4056,7 @@ mod repodata_proxy_tests {
             storage,
             &locks,
             None,
-            crate::retention::RetentionRun {
-                rules: &rules,
-                dry_run: false,
-                raw_proxies: &std::collections::BTreeMap::new(),
-            },
+            crate::retention::hosted(&rules, false),
         )
         .await;
 
