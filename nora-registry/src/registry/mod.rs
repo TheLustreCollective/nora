@@ -178,6 +178,17 @@ pub(crate) fn method_not_allowed(allow: &'static str) -> Response {
 /// ~1.7k packages on GCS).
 const SIDECAR_READ_CONCURRENCY: usize = 32;
 
+/// The keys under `prefix`, each named as a read finds it. The older `_at_` form is left out: only
+/// a prefix with `@` lists it, and for rpm and deb those objects belong to another repository.
+pub(crate) async fn keys_as_read(
+    storage: &crate::storage::Storage,
+    prefix: &str,
+) -> Result<Vec<String>, crate::storage::StorageError> {
+    let listed = storage.list_with_meta_as_read(prefix).await?;
+
+    Ok(listed.current.into_iter().map(|(key, _)| key).collect())
+}
+
 /// Read and parse every JSON sidecar under `prefix`, fetching concurrently.
 ///
 /// Returns records in arbitrary order — callers sort for deterministic
@@ -187,8 +198,7 @@ pub(crate) async fn read_json_sidecars<T: serde::de::DeserializeOwned>(
     prefix: &str,
 ) -> Result<Vec<T>, String> {
     use futures::TryStreamExt;
-    let keys = storage
-        .list(prefix)
+    let keys = keys_as_read(storage, prefix)
         .await
         .map_err(|e| format!("list sidecars: {}", e.operator_detail()))?;
     futures::stream::iter(keys.into_iter().filter(|key| key.ends_with(".json")))
@@ -216,11 +226,31 @@ pub(crate) async fn read_keyed_blobs(
     storage: &crate::storage::Storage,
     prefix: &str,
 ) -> Result<Vec<(String, axum::body::Bytes)>, (String, crate::storage::StorageError)> {
-    use futures::TryStreamExt;
     let keys = storage
         .list(prefix)
         .await
         .map_err(|e| (prefix.to_string(), e))?;
+
+    read_blobs(storage, keys).await
+}
+
+pub(crate) async fn read_keyed_blobs_as_read(
+    storage: &crate::storage::Storage,
+    prefix: &str,
+) -> Result<Vec<(String, axum::body::Bytes)>, (String, crate::storage::StorageError)> {
+    let keys = keys_as_read(storage, prefix)
+        .await
+        .map_err(|e| (prefix.to_string(), e))?;
+
+    read_blobs(storage, keys).await
+}
+
+async fn read_blobs(
+    storage: &crate::storage::Storage,
+    keys: Vec<String>,
+) -> Result<Vec<(String, axum::body::Bytes)>, (String, crate::storage::StorageError)> {
+    use futures::TryStreamExt;
+
     let read: Vec<Option<(String, axum::body::Bytes)>> = futures::stream::iter(keys)
         .map(|key| async move {
             match storage.get(&key).await {
