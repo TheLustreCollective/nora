@@ -93,6 +93,18 @@ impl HostedRegistry for Deb {
         repo_publish_lock_key(repo)
     }
 
+    async fn package_digests(
+        storage: &Storage,
+        repo: &str,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let records = package_records(storage, repo).await?;
+
+        Ok(records
+            .into_iter()
+            .map(|record| (record.filename, record.sha256))
+            .collect())
+    }
+
     async fn rebuild_index(
         storage: &Storage,
         signer: Option<&RepoSigner>,
