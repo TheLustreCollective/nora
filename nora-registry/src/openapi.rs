@@ -133,6 +133,7 @@ use crate::AppState;
         crate::openapi::rpm_transaction_open,
         crate::openapi::rpm_transaction_commit,
         crate::openapi::rpm_transaction_abort,
+        crate::openapi::rpm_copy,
         // Debian (APT)
         crate::openapi::deb_release,
         crate::openapi::deb_dist_release,
@@ -146,6 +147,7 @@ use crate::AppState;
         crate::openapi::deb_transaction_open,
         crate::openapi::deb_transaction_commit,
         crate::openapi::deb_transaction_abort,
+        crate::openapi::deb_copy,
         // CPAN
         crate::openapi::cpan_index,
         crate::openapi::cpan_download,
@@ -1332,6 +1334,28 @@ pub async fn rpm_transaction_commit() {}
 )]
 pub async fn rpm_transaction_abort() {}
 
+/// Copy every package of a hosted repository into another as one transaction
+#[utoipa::path(
+    post,
+    path = "/rpm/{repo}/-/copy",
+    tag = "rpm",
+    params(
+        ("repo" = String, Path, description = "Name of the repository to copy into"),
+        ("X-Nora-Copy-Source" = String, Header, description = "Name of the hosted rpm repository to copy from"),
+        ("X-Nora-Transaction" = String, Header, description = "Transaction id, chosen by the client: 1 to 64 characters from A-Z, a-z, 0-9, '.', '_' and '-'; no '.' first and no '..'")
+    ),
+    responses(
+        (status = 200, description = "Copied; JSON counts of copied packages and of packages that were already present. A repeated copy gets the same answer"),
+        (status = 400, description = "Invalid repository name or transaction id, or the source is not another repository"),
+        (status = 403, description = "The token has no access to this repository"),
+        (status = 404, description = "The source repository has no packages"),
+        (status = 409, description = "The repository has a package with the same path and other bytes, or one of the repositories is proxied"),
+        (status = 410, description = "The transaction is expired, or it was committed with uploads"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn rpm_copy() {}
+
 // -------------------- Debian (APT) --------------------
 
 /// Repository index metadata (apt entry point for a flat repo)
@@ -1562,6 +1586,28 @@ pub async fn deb_transaction_commit() {}
     )
 )]
 pub async fn deb_transaction_abort() {}
+
+/// Copy every package of a hosted repository into another as one transaction
+#[utoipa::path(
+    post,
+    path = "/deb/{repo}/-/copy",
+    tag = "deb",
+    params(
+        ("repo" = String, Path, description = "Name of the repository to copy into"),
+        ("X-Nora-Copy-Source" = String, Header, description = "Name of the hosted deb repository to copy from"),
+        ("X-Nora-Transaction" = String, Header, description = "Transaction id, chosen by the client: 1 to 64 characters from A-Z, a-z, 0-9, '.', '_' and '-'; no '.' first and no '..'")
+    ),
+    responses(
+        (status = 200, description = "Copied; JSON counts of copied packages and of packages that were already present. A repeated copy gets the same answer"),
+        (status = 400, description = "Invalid repository name or transaction id, or the source is not another repository"),
+        (status = 403, description = "The token has no access to this repository"),
+        (status = 404, description = "The source repository has no packages"),
+        (status = 409, description = "The repository has a package with the same path and other bytes, or one of the repositories is proxied"),
+        (status = 410, description = "The transaction is expired, or it was committed with uploads"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn deb_copy() {}
 
 // -------------------- CPAN --------------------
 
