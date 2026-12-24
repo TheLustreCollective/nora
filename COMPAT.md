@@ -674,8 +674,7 @@ fetches nothing. Limits:
   for, so a client that pins a state reads it soon after NORA served the `InRelease`.
 - Nothing is pruned (#1412): kept `InRelease` copies and by-hash files stay in storage, and proxy-cache
   eviction leaves by-hash files. A rebuild of a hosted repo deletes no by-hash file that a kept
-  `InRelease` or the one it replaces names. Below `dists/` it deletes the others; a flat repo
-  keeps each by-hash file.
+  `InRelease` or the one it replaces names, and deletes each other `by-hash/SHA256/{sha256}` copy.
 - Hosted repo: a pin holds the `InRelease` and the index files it lists, not the packages. A
   package is the current one: a package deleted or replaced since is `404` or the new bytes.
 - Hosted repo: a state is kept when a client reads its `InRelease` with `GET`. A state that

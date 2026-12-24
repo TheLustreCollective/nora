@@ -649,9 +649,10 @@ pub(crate) async fn regenerate_indexes(
     files.extend(releases);
 
     let repo_prefix = format!("deb/{repo}/");
-    let existing = super::keys_as_read(storage, &format!("{repo_prefix}dists/"))
+    let mut existing = super::keys_as_read(storage, &format!("{repo_prefix}dists/"))
         .await
         .map_err(|e| format!("list dists: {}", e.operator_detail()))?;
+    existing.extend(root_by_hash(storage, &repo_prefix).await?);
     let mut kept = kept_by_hash(storage, repo).await?;
     kept.extend(live_by_hash(storage, &repo_prefix, &existing).await);
 
@@ -697,6 +698,22 @@ fn with_by_hash(name: String, data: Vec<u8>) -> [(String, Vec<u8>); 2] {
     [(copy, data.clone()), (name, data)]
 }
 
+async fn root_by_hash(storage: &crate::Storage, repo_prefix: &str) -> Result<Vec<String>, String> {
+    let prefix = format!("{repo_prefix}by-hash/SHA256/");
+
+    let mut keys = super::keys_as_read(storage, &prefix)
+        .await
+        .map_err(|e| format!("list by-hash: {}", e.operator_detail()))?;
+
+    keys.retain(|key| {
+        key.strip_prefix(&prefix)
+            .and_then(Sha256Hex::parse)
+            .is_some()
+    });
+
+    Ok(keys)
+}
+
 async fn live_by_hash(
     storage: &crate::Storage,
     repo_prefix: &str,
@@ -704,15 +721,14 @@ async fn live_by_hash(
 ) -> BTreeSet<String> {
     let mut named = BTreeSet::new();
 
-    for key in keys {
-        let Some(path) = key
-            .strip_prefix(repo_prefix)
-            .filter(|path| path.ends_with("/InRelease") || path.ends_with("/Release"))
-        else {
-            continue;
-        };
+    let releases = keys
+        .iter()
+        .filter_map(|key| key.strip_prefix(repo_prefix))
+        .filter(|path| path.ends_with("/InRelease") || path.ends_with("/Release"))
+        .chain([INRELEASE, "Release"]);
 
-        if let Ok(body) = storage.get(key).await {
+    for path in releases {
+        if let Ok(body) = storage.get(&format!("{repo_prefix}{path}")).await {
             named.extend(
                 listed_files(path, &body)
                     .iter()
@@ -4537,6 +4553,143 @@ mod by_hash_tests {
             first_state_after_a_second_publish(&create_test_context(), STABLE, "InRelease").await;
 
         assert_eq!(served, [true; 2]);
+    }
+
+    async fn copies_of(ctx: &TestContext, path: &str) -> Vec<String> {
+        listed_files(path, &stored(ctx, path).await)
+            .iter()
+            .map(|(file, sha256)| by_hash_path(file, sha256))
+            .collect()
+    }
+
+    async fn all_stored(ctx: &TestContext, copies: &[String]) -> bool {
+        let mut stored = true;
+
+        for copy in copies {
+            let key = format!("deb/myrepo/{copy}");
+
+            stored &= ctx.state.storage.stat(&key).await.is_some();
+        }
+
+        stored
+    }
+
+    async fn none_stored(ctx: &TestContext, copies: &[String]) -> bool {
+        let mut none = true;
+
+        for copy in copies {
+            none &= !all_stored(ctx, std::slice::from_ref(copy)).await;
+        }
+
+        none
+    }
+
+    #[tokio::test]
+    async fn a_third_publish_deletes_the_copies_of_the_first_and_keeps_those_of_the_second() {
+        for (query, dir) in [FLAT, STABLE] {
+            let ctx = create_test_context();
+
+            let path = format!("{dir}InRelease");
+
+            publish(&ctx, "a", query).await;
+
+            let first = copies_of(&ctx, &path).await;
+
+            publish(&ctx, "b", query).await;
+
+            let second = copies_of(&ctx, &path).await;
+
+            publish(&ctx, "c", query).await;
+
+            assert_eq!((first.len(), second.len()), (2, 2));
+            assert!(none_stored(&ctx, &first).await, "{path}");
+            assert!(all_stored(&ctx, &second).await, "{path}");
+            assert!(
+                all_stored(&ctx, &copies_of(&ctx, &path).await).await,
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsigned_flat_repo_deletes_the_copies_of_the_first_of_three_publishes() {
+        let ctx = create_test_context_with_config(|config| config.signing.enabled = false);
+
+        publish(&ctx, "a", "").await;
+
+        let first = copies_of(&ctx, "Release").await;
+
+        publish(&ctx, "b", "").await;
+
+        let second = copies_of(&ctx, "Release").await;
+
+        publish(&ctx, "c", "").await;
+
+        assert!(none_stored(&ctx, &first).await);
+        assert!(all_stored(&ctx, &second).await);
+    }
+
+    #[tokio::test]
+    async fn the_copies_of_a_flat_pin_stay() {
+        let ctx = create_test_context();
+
+        publish(&ctx, "a", "").await;
+
+        let pinned = copies_of(&ctx, "InRelease").await;
+
+        let read = send(&ctx.app, Method::GET, "/deb/myrepo/InRelease", "").await;
+
+        assert!(read.headers().contains_key("content-location"));
+
+        for name in ["b", "c", "d"] {
+            publish(&ctx, name, "").await;
+        }
+
+        assert!(all_stored(&ctx, &pinned).await);
+    }
+
+    #[tokio::test]
+    async fn a_repo_with_both_layouts_deletes_the_old_copies_of_each() {
+        let ctx = create_test_context();
+
+        publish(&ctx, "a", FLAT.0).await;
+
+        publish(&ctx, "b", STABLE.0).await;
+
+        let mut old = copies_of(&ctx, "InRelease").await;
+
+        old.extend(copies_of(&ctx, "dists/stable/InRelease").await);
+
+        for (name, query) in [("c", FLAT.0), ("d", STABLE.0), ("e", FLAT.0)] {
+            publish(&ctx, name, query).await;
+        }
+
+        let mut live = copies_of(&ctx, "InRelease").await;
+
+        live.extend(copies_of(&ctx, "dists/stable/InRelease").await);
+
+        assert_eq!((old.len(), live.len()), (4, 4));
+        assert!(none_stored(&ctx, &old).await);
+        assert!(all_stored(&ctx, &live).await);
+    }
+
+    #[tokio::test]
+    async fn a_package_in_the_by_hash_directory_of_a_flat_repo_stays() {
+        let ctx = create_test_context();
+
+        let uri = "/deb/myrepo/by-hash/SHA256/x.deb";
+
+        let body = super::test_fixtures::build_deb("x", "1.0");
+
+        send(&ctx.app, Method::PUT, uri, body.clone()).await;
+
+        for name in ["a", "b", "c"] {
+            publish(&ctx, name, "").await;
+        }
+
+        let served = send(&ctx.app, Method::GET, uri, "").await;
+
+        assert_eq!(body_bytes(served).await, body);
     }
 
     #[tokio::test]
