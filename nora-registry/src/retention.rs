@@ -18,6 +18,7 @@ use prometheus::{
 use tracing::info;
 
 use crate::config::{RepoProxyEntry, RetentionRule};
+use crate::registry::transaction::{complete_committed, HostedRegistry};
 use crate::storage::Storage;
 use crate::validation::ends_with_ci;
 use crate::PublishLocks;
@@ -1039,6 +1040,10 @@ pub enum Skipped {
     /// Nothing of a registry was planned, or deleted from the failure on: a listing it needs
     /// failed.
     Registry(crate::registry_type::RegistryType, ListingFailed),
+    Repository {
+        name: String,
+        error: String,
+    },
     /// One version left out whole: the store did not answer for the age of one of its keys.
     Version(SkippedVersion),
 }
@@ -1069,19 +1074,18 @@ impl RetentionResult {
     /// What an operator reads about the skipped versions: one line per rule with their number,
     /// and at most `examples` of them by name. Empty when nothing was skipped.
     pub fn skipped_report(&self, examples: usize) -> Vec<String> {
-        let registries = self.skipped.iter().filter_map(|s| match s {
+        let registries_and_repositories = self.skipped.iter().filter_map(|s| match s {
             Skipped::Registry(registry, why) => Some(format!(
                 "registry `{}`: nothing planned or deleted from the failure on — {why}",
                 registry.as_str()
             )),
+            Skipped::Repository { name, error } => Some(format!(
+                "repository `{name}`: nothing deleted, a stopped commit was not completed — {error}"
+            )),
             Skipped::Version(_) => None,
         });
-        let versions = self.skipped.iter().filter_map(|s| match s {
-            Skipped::Version(v) => Some(v),
-            Skipped::Registry(..) => None,
-        });
-        registries
-            .chain(skipped_version_lines(versions, examples))
+        registries_and_repositories
+            .chain(skipped_version_lines(self.skipped_versions(), examples))
             .collect()
     }
 
@@ -1089,7 +1093,7 @@ impl RetentionResult {
     pub fn skipped_versions(&self) -> impl Iterator<Item = &SkippedVersion> {
         self.skipped.iter().filter_map(|s| match s {
             Skipped::Version(v) => Some(v),
-            Skipped::Registry(..) => None,
+            Skipped::Registry(..) | Skipped::Repository { .. } => None,
         })
     }
 }
@@ -1185,6 +1189,32 @@ pub(crate) fn hosted(rules: &[RetentionRule], dry_run: bool) -> RetentionRun<'_>
     }
 }
 
+async fn complete_commits(
+    storage: &Storage,
+    publish_locks: &PublishLocks,
+    repository: &str,
+) -> Result<(), String> {
+    if let Some(repo) = repository.strip_prefix("rpm:") {
+        complete_commits_of::<crate::registry::rpm::Rpm>(storage, publish_locks, repo).await
+    } else if let Some(repo) = repository.strip_prefix("deb:") {
+        complete_commits_of::<crate::registry::deb::Deb>(storage, publish_locks, repo).await
+    } else {
+        Ok(())
+    }
+}
+
+async fn complete_commits_of<R: HostedRegistry>(
+    storage: &Storage,
+    publish_locks: &PublishLocks,
+    repo: &str,
+) -> Result<(), String> {
+    let lock = crate::acquire_publish_lock(publish_locks, &R::publish_lock_key(repo));
+
+    let _guard = lock.lock().await;
+
+    complete_committed::<R>(storage, repo).await
+}
+
 /// Run retention across all registries.
 ///
 /// `publish_locks` serializes deletions with concurrent publish operations
@@ -1278,6 +1308,8 @@ pub async fn run_retention(
         std::collections::BTreeMap::new();
     let mut regen: std::collections::BTreeSet<(&'static str, String)> =
         std::collections::BTreeSet::new();
+    let mut commits_completed: std::collections::BTreeMap<String, bool> =
+        std::collections::BTreeMap::new();
 
     for (group_name, versions) in all_groups {
         // Find matching rule for this group
@@ -1293,6 +1325,34 @@ pub async fn run_retention(
         }
 
         if !dry_run {
+            let repository = group_name
+                .split_once('/')
+                .map_or(group_name.as_str(), |(repository, _)| repository);
+
+            let completed = match commits_completed.get(repository) {
+                Some(completed) => *completed,
+                None => {
+                    let outcome = complete_commits(storage, publish_locks, repository).await;
+
+                    let completed = outcome.is_ok();
+
+                    commits_completed.insert(repository.to_string(), completed);
+
+                    if let Err(error) = outcome {
+                        skipped.push(Skipped::Repository {
+                            name: repository.to_string(),
+                            error,
+                        });
+                    }
+
+                    completed
+                }
+            };
+
+            if !completed {
+                continue;
+            }
+
             // Only the plans carried out are deleted versions: one whose version changed
             // since it was planned is kept, and reported nowhere as deleted.
             let mut deleted = Vec::with_capacity(plans.len());
@@ -6470,7 +6530,7 @@ mod pypi_inputs_listed_in_full {
                 .iter()
                 .filter_map(|s| match s {
                     Skipped::Registry(registry, why) => Some((*registry, why.prefix.as_str())),
-                    Skipped::Version(_) => None,
+                    Skipped::Repository { .. } | Skipped::Version(_) => None,
                 })
                 .collect::<Vec<_>>(),
             vec![(crate::registry_type::RegistryType::PyPI, prefix)],
@@ -6576,7 +6636,7 @@ mod pypi_inputs_listed_in_full {
                 .iter()
                 .filter_map(|s| match s {
                     Skipped::Registry(registry, why) => Some((*registry, why.prefix.as_str())),
-                    Skipped::Version(_) => None,
+                    Skipped::Repository { .. } | Skipped::Version(_) => None,
                 })
                 .collect::<Vec<_>>(),
             vec![(
@@ -6631,7 +6691,7 @@ mod pypi_inputs_listed_in_full {
                 .iter()
                 .filter_map(|s| match s {
                     Skipped::Registry(registry, why) => Some((*registry, why.prefix.as_str())),
-                    Skipped::Version(_) => None,
+                    Skipped::Repository { .. } | Skipped::Version(_) => None,
                 })
                 .collect::<Vec<_>>(),
             vec![(
@@ -6686,7 +6746,7 @@ mod every_listing_reaches_the_report {
                 .iter()
                 .filter_map(|s| match s {
                     Skipped::Registry(r, why) => Some((r.as_str(), why.prefix.as_str())),
-                    Skipped::Version(_) => None,
+                    Skipped::Repository { .. } | Skipped::Version(_) => None,
                 })
                 .collect();
             if reported != vec![(registry, prefix)] {

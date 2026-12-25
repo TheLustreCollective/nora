@@ -27,16 +27,20 @@
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
-use crate::config::registry::{repo_upstream, RepoUpstream};
-use crate::config::UpstreamAuth;
+use crate::config::registry::{repo_upstream, RepoProxyEntry, RepoUpstream};
+use crate::config::{Config, UpstreamAuth};
 use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
+use crate::registry::transaction::{self, HostedRegistry, StagedPackage, TransactionId};
 use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
+use crate::registry_type::RegistryType;
+use crate::signing::RepoSigner;
+use crate::storage::Storage;
 use crate::validation::validate_storage_key;
 use crate::AppState;
 use axum::{
     body::Bytes,
     extract::{Path, Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
     Extension, Router,
@@ -61,6 +65,41 @@ pub fn routes() -> Router<AppState> {
                 .delete(delete_package)
                 .fallback(|| async { method_not_allowed("GET, HEAD, PUT, DELETE") }),
         )
+        .merge(transaction::routes::<Deb>())
+}
+
+pub(crate) struct Deb;
+
+impl HostedRegistry for Deb {
+    const REGISTRY: RegistryType = RegistryType::Deb;
+
+    fn enabled(config: &Config) -> bool {
+        config.deb.enabled
+    }
+
+    fn proxies(config: &Config) -> &BTreeMap<String, RepoProxyEntry> {
+        &config.deb.proxies
+    }
+
+    fn package_key(repo: &str, path: &str) -> String {
+        package_key(repo, path)
+    }
+
+    fn sidecar_key(repo: &str, path: &str) -> String {
+        sidecar_key(repo, path)
+    }
+
+    fn publish_lock_key(repo: &str) -> String {
+        repo_publish_lock_key(repo)
+    }
+
+    async fn rebuild_index(
+        storage: &Storage,
+        signer: Option<&RepoSigner>,
+        repo: &str,
+    ) -> Result<(), String> {
+        regenerate_indexes(storage, signer, repo).await
+    }
 }
 
 /// Sidecar prefix inside a repo. Rejected as an upload path component, so it
@@ -128,6 +167,11 @@ fn validate_package_path(repo: &str, path: &str) -> Result<(), &'static str> {
     if !matches!(RepoPath::parse(path), Some(RepoPath::Live(_))) {
         return Err("@sha256: names a pinned repo state");
     }
+
+    if path.starts_with("-/") {
+        return Err("-/ is reserved for repository operations");
+    }
+
     Ok(())
 }
 
@@ -436,7 +480,7 @@ fn sha256_hex(d: &[u8]) -> String {
 
 fn generate_release(packages: &[u8], packages_gz: &[u8], repo: &str) -> String {
     format!(
-        "Origin: NORA\nLabel: {repo}\nDate: {}\nMD5Sum:\n{}{}SHA256:\n{}{}",
+        "Origin: NORA\nLabel: {repo}\nDate: {}\nAcquire-By-Hash: yes\nMD5Sum:\n{}{}SHA256:\n{}{}",
         release_date(),
         hash_entry(packages, "Packages", md5_hex),
         hash_entry(packages_gz, "Packages.gz", md5_hex),
@@ -461,7 +505,7 @@ fn generate_dist_release(
         sha_lines.push_str(&hash_entry(data, name, sha256_hex));
     }
     format!(
-        "Origin: NORA\nLabel: {repo}\nSuite: {dist}\nCodename: {dist}\nDate: {}\nArchitectures: {}\nComponents: {}\nMD5Sum:\n{md5_lines}SHA256:\n{sha_lines}",
+        "Origin: NORA\nLabel: {repo}\nSuite: {dist}\nCodename: {dist}\nDate: {}\nAcquire-By-Hash: yes\nArchitectures: {}\nComponents: {}\nMD5Sum:\n{md5_lines}SHA256:\n{sha_lines}",
         release_date(),
         arches.iter().copied().collect::<Vec<_>>().join(" "),
         components.join(" "),
@@ -493,12 +537,12 @@ fn signed_release(
     let mut out = vec![(format!("{prefix}Release"), release.as_bytes().to_vec())];
     if let Some(signer) = signer {
         out.push((
-            format!("{prefix}InRelease"),
-            signer.clearsign(release)?.into_bytes(),
-        ));
-        out.push((
             format!("{prefix}Release.gpg"),
             signer.sign_detached(release.as_bytes())?.into_bytes(),
+        ));
+        out.push((
+            format!("{prefix}InRelease"),
+            signer.clearsign(release)?.into_bytes(),
         ));
     }
     Ok(out)
@@ -511,9 +555,6 @@ fn signed_release(
 /// publish) rather than writing a truncated index — same contract as the
 /// cargo index and the rpm handler.
 ///
-/// Indexes have fixed names (no by-hash), so a client that fetched Release
-/// mid-regeneration can see a hash mismatch on Packages; apt reports it and
-/// succeeds on retry — same window as reprepro/aptly.
 /// AppState-free so callers outside the request path (reindex, and later
 /// retention / key-rotation sweeps) can rebuild a repo with just storage and
 /// the signer.
@@ -522,6 +563,8 @@ pub(crate) async fn regenerate_indexes(
     signer: Option<&crate::signing::RepoSigner>,
     repo: &str,
 ) -> Result<(), String> {
+    transaction::complete_committed::<Deb>(storage, repo).await?;
+
     let meta_prefix = format!("deb/{repo}/{META_DIR}/");
     let mut pkgs: Vec<PkgRecord> = super::read_json_sidecars(storage, &meta_prefix).await?;
     // Deterministic output: same package set → byte-identical indexes
@@ -549,6 +592,7 @@ pub(crate) async fn regenerate_indexes(
     // signatures last — a reader never sees a Release (or signature)
     // referencing bytes that are not there yet.
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut releases: Vec<(String, Vec<u8>)> = Vec::new();
 
     // The flat root layout is kept for a purely-flat repo (even when empty —
     // an emptied repo keeps serving empty indexes) and dropped once every
@@ -557,9 +601,9 @@ pub(crate) async fn regenerate_indexes(
         let packages = packages_index(flat.iter().copied());
         let packages_gz = gzip(&packages)?;
         let release = generate_release(&packages, &packages_gz, repo);
-        files.push(("Packages".into(), packages));
-        files.push(("Packages.gz".into(), packages_gz));
-        files.extend(signed_release(signer, "", &release)?);
+        files.extend(with_by_hash("Packages".into(), packages));
+        files.extend(with_by_hash("Packages.gz".into(), packages_gz));
+        releases.extend(signed_release(signer, "", &release)?);
     }
 
     for (dist, comps) in &dists {
@@ -598,10 +642,19 @@ pub(crate) async fn regenerate_indexes(
         files.extend(
             indexes
                 .into_iter()
-                .map(|(name, data)| (format!("{prefix}{name}"), data)),
+                .flat_map(|(name, data)| with_by_hash(format!("{prefix}{name}"), data)),
         );
-        files.extend(signed_release(signer, &prefix, &release)?);
+        releases.extend(signed_release(signer, &prefix, &release)?);
     }
+    files.extend(releases);
+
+    let repo_prefix = format!("deb/{repo}/");
+    let mut existing = super::keys_as_read(storage, &format!("{repo_prefix}dists/"))
+        .await
+        .map_err(|e| format!("list dists: {}", e.operator_detail()))?;
+    existing.extend(root_by_hash(storage, &repo_prefix).await?);
+    let mut kept = kept_by_hash(storage, repo).await?;
+    kept.extend(live_by_hash(storage, &repo_prefix, &existing).await?);
 
     let desired: BTreeSet<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
     for (name, data) in &files {
@@ -615,7 +668,6 @@ pub(crate) async fn regenerate_indexes(
     // is fully structured, signatures after signing was turned off (stale
     // ones would hard-fail apt's verification), and any dists/ key from a
     // removed distribution/component/arch.
-    let repo_prefix = format!("deb/{repo}/");
     for name in RESERVED {
         let key = format!("{repo_prefix}{name}");
         if !desired.contains(name) && storage.stat(&key).await.is_some() {
@@ -625,10 +677,6 @@ pub(crate) async fn regenerate_indexes(
                 .map_err(|e| format!("delete stale {name}: {e}"))?;
         }
     }
-    let kept = kept_by_hash(storage, repo).await?;
-    let existing = super::keys_as_read(storage, &format!("{repo_prefix}dists/"))
-        .await
-        .map_err(|e| format!("list dists: {}", e.operator_detail()))?;
     for key in existing {
         let stale = match key.strip_prefix(&repo_prefix) {
             Some(rel) => !desired.contains(rel) && !kept.contains(rel),
@@ -642,6 +690,61 @@ pub(crate) async fn regenerate_indexes(
         }
     }
     Ok(())
+}
+
+fn with_by_hash(name: String, data: Vec<u8>) -> [(String, Vec<u8>); 2] {
+    let copy = by_hash_path(&name, &Sha256Hex::of(&data));
+
+    [(copy, data.clone()), (name, data)]
+}
+
+async fn root_by_hash(storage: &crate::Storage, repo_prefix: &str) -> Result<Vec<String>, String> {
+    let prefix = format!("{repo_prefix}by-hash/SHA256/");
+
+    let mut keys = super::keys_as_read(storage, &prefix)
+        .await
+        .map_err(|e| format!("list by-hash: {}", e.operator_detail()))?;
+
+    keys.retain(|key| {
+        key.strip_prefix(&prefix)
+            .and_then(Sha256Hex::parse)
+            .is_some()
+    });
+
+    Ok(keys)
+}
+
+async fn live_by_hash(
+    storage: &crate::Storage,
+    repo_prefix: &str,
+    keys: &[String],
+) -> Result<BTreeSet<String>, String> {
+    let mut named = BTreeSet::new();
+
+    let releases = keys
+        .iter()
+        .filter_map(|key| key.strip_prefix(repo_prefix))
+        .filter(|path| path.ends_with("/InRelease") || path.ends_with("/Release"))
+        .chain([INRELEASE, "Release"]);
+
+    for path in releases {
+        let key = format!("{repo_prefix}{path}");
+
+        match storage.get(&key).await {
+            Ok(body) => named.extend(
+                listed_files(path, &body)
+                    .iter()
+                    .map(|(file, sha256)| by_hash_path(file, sha256)),
+            ),
+            Err(crate::storage::StorageError::NotFound) => {}
+            Err(crate::storage::StorageError::IntegrityViolation) => {
+                tracing::error!(key = %key, "deb: damaged Release, the rebuild keeps no by-hash copy for it");
+            }
+            Err(e) => return Err(format!("read {key}: {e}")),
+        }
+    }
+
+    Ok(named)
 }
 
 async fn kept_by_hash(storage: &crate::Storage, repo: &str) -> Result<BTreeSet<String>, String> {
@@ -660,9 +763,11 @@ async fn kept_by_hash(storage: &crate::Storage, repo: &str) -> Result<BTreeSet<S
         .collect())
 }
 
-fn listed_files(inrelease_path: &str, body: &[u8]) -> Vec<(String, Sha256Hex)> {
-    let (Some(dir), Some(release)) = (inrelease_path.strip_suffix(INRELEASE), Release::parse(body))
-    else {
+fn listed_files(release_path: &str, body: &[u8]) -> Vec<(String, Sha256Hex)> {
+    let dir = release_path
+        .strip_suffix(INRELEASE)
+        .or_else(|| release_path.strip_suffix("Release"));
+    let (Some(dir), Some(release)) = (dir, Release::parse(body)) else {
         return Vec::new();
     };
     release
@@ -712,6 +817,7 @@ async fn listed_copy(storage: &crate::Storage, key: &str, sha256: &Sha256Hex) ->
 
 async fn upload(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((repo, path)): Path<(String, String)>,
     Query(query): Query<PublishQuery>,
     Extension(authority): Extension<NamespaceAuthority>,
@@ -735,6 +841,10 @@ async fn upload(
     if enforce_namespace_scope(&authority, &repo).is_err() {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let transaction = match TransactionId::from_headers(&headers) {
+        Ok(transaction) => transaction,
+        Err(refusal) => return refusal.into_response(),
+    };
     if body.len() as u64 > state.config.deb.max_file_size {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -765,6 +875,26 @@ async fn upload(
         return StatusCode::BAD_REQUEST.into_response();
     }
 
+    let nva = format!("{}_{}_{}", record.package, record.version, record.arch);
+
+    if let Some(id) = &transaction {
+        let package = StagedPackage {
+            path: &path,
+            name: &nva,
+            body: &body,
+            sidecar: &sidecar,
+        };
+
+        return transaction::stage::<Deb>(
+            &state,
+            &repo,
+            id,
+            package,
+            crate::auth::audit_actor(&user),
+        )
+        .await;
+    }
+
     // Serialize publishes/deletes per repo: the index rebuild is a
     // list-read-generate-write cycle over the whole repo (same TOCTOU
     // rationale as the maven-metadata.xml lock).
@@ -792,7 +922,6 @@ async fn upload(
             .into_response();
     }
 
-    let nva = format!("{}_{}_{}", record.package, record.version, record.arch);
     state.metrics.record_upload("deb");
     state.audit.log(AuditEntry::new(
         "push",
@@ -1301,8 +1430,6 @@ async fn download(
             if is_package {
                 builder = builder.header(header::ACCEPT_RANGES, "bytes");
             }
-            // Index files are rewritten in place on every publish (fixed
-            // names, no by-hash) — clients must revalidate.
             if RESERVED.contains(&path) || path.starts_with("dists/") {
                 builder = builder.header(header::CACHE_CONTROL, "no-cache");
             }
@@ -1341,6 +1468,7 @@ async fn download(
 
 async fn check_exists(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((repo, path)): Path<(String, String)>,
 ) -> Response {
     if !state.config.deb.enabled {
@@ -1395,7 +1523,16 @@ async fn check_exists(
     if validate_storage_key(&key).is_err() || path.starts_with(META_DIR) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let stored = state.storage.stat(&key).await;
+    let transaction = match TransactionId::from_headers(&headers) {
+        Ok(transaction) => transaction,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let stored = match (state.storage.stat(&key).await, &transaction) {
+        (None, Some(id)) => {
+            transaction::staged_package::<Deb>(&state.storage, &repo, id, path).await
+        }
+        (stored, _) => stored,
+    };
     head_response(stored.map(|meta| meta.size), content_type(path))
 }
 
@@ -1460,6 +1597,11 @@ async fn delete_package(
     let lock = state.publish_lock(&repo_publish_lock_key(&repo));
     let _guard = lock.lock().await;
 
+    if let Err(e) = transaction::complete_committed::<Deb>(&state.storage, &repo).await {
+        tracing::error!(error = %e, repo = %repo, "deb delete: committed transaction not completed");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+
     match state.storage.delete(&key).await {
         Ok(()) => {}
         Err(crate::storage::StorageError::NotFound) => {
@@ -1522,6 +1664,11 @@ async fn reindex(
 
     let lock = state.publish_lock(&repo_publish_lock_key(&repo));
     let _guard = lock.lock().await;
+
+    if let Err(e) = transaction::complete_committed::<Deb>(&state.storage, &repo).await {
+        tracing::error!(error = %e, repo = %repo, "deb reindex: committed transaction not completed");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
 
     let prefix = format!("deb/{repo}/");
     let keys = match super::keys_as_read(&state.storage, &prefix).await {
@@ -2142,6 +2289,21 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn an_upload_below_the_reserved_dash_segment_is_refused() {
+        let ctx = create_test_context();
+
+        let resp = send(
+            &ctx.app,
+            Method::PUT,
+            "/deb/myrepo/-/x.deb",
+            build_test_deb("x", "1.0"),
+        )
+        .await;
+
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn test_deb_max_file_size_enforced() {
         let ctx =
             crate::test_helpers::create_test_context_with_config(|c| c.deb.max_file_size = 16);
@@ -2166,6 +2328,7 @@ mod integration_tests {
 
         let resp = super::upload(
             axum::extract::State(ctx.state.clone()),
+            axum::http::HeaderMap::new(),
             axum::extract::Path(("otherrepo".to_string(), "x.deb".to_string())),
             axum::extract::Query(super::PublishQuery::default()),
             axum::Extension(scoped(ScopeEnforcement::Enforce)),
@@ -2178,6 +2341,7 @@ mod integration_tests {
 
         let resp = super::upload(
             axum::extract::State(ctx.state.clone()),
+            axum::http::HeaderMap::new(),
             axum::extract::Path(("myrepo".to_string(), "x.deb".to_string())),
             axum::extract::Query(super::PublishQuery::default()),
             axum::Extension(scoped(ScopeEnforcement::Enforce)),
@@ -4346,7 +4510,7 @@ mod inrelease_proxy_tests {
         let old = format!("/deb/hosted/{}", pinned(&v1, "InRelease"));
         assert_eq!(status(&ctx, Method::GET, &old).await, StatusCode::NOT_FOUND);
         let keys = ctx.state.storage.list("deb/hosted/").await.unwrap();
-        assert!(keys.iter().all(|k| !k.contains("by-hash")), "{keys:?}");
+        assert!(keys.iter().all(|k| !k.contains("/inrelease/")), "{keys:?}");
         let (_, pin) = live(&ctx, "InRelease").await;
         assert_eq!(
             status(&ctx, Method::GET, &pin.unwrap()).await,
@@ -4445,11 +4609,466 @@ mod inrelease_proxy_tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(location(&resp), None);
         let keys = ctx.state.storage.list("deb/hosted/").await.unwrap();
-        assert!(
-            keys.iter()
-                .all(|k| !k.contains("/inrelease/") && !k.contains("by-hash")),
-            "{keys:?}"
-        );
+        assert!(keys.iter().all(|k| !k.contains("/inrelease/")), "{keys:?}");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod by_hash_tests {
+    use super::{by_hash_path, listed_files, Sha256Hex};
+    use crate::storage::StorageError;
+    use crate::test_helpers::{
+        body_bytes, create_test_context, create_test_context_with_config,
+        create_test_context_with_storage, mutation_probe, outage_storage, send, send_with_headers,
+        TestContext,
+    };
+    use axum::{
+        body::Bytes,
+        http::{Method, StatusCode},
+    };
+
+    const FLAT: (&str, &str) = ("", "");
+
+    const STABLE: (&str, &str) = ("?distribution=stable", "dists/stable/");
+
+    async fn publish(ctx: &TestContext, name: &str, query: &str) {
+        let response = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/deb/myrepo/pool/{name}.deb{query}"),
+            super::test_fixtures::build_deb(name, "1.0"),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    async fn stored(ctx: &TestContext, path: &str) -> Bytes {
+        let key = format!("deb/myrepo/{path}");
+
+        ctx.state.storage.get(&key).await.unwrap()
+    }
+
+    async fn listed_are_served(ctx: &TestContext, path: &str, release: &[u8]) -> Vec<bool> {
+        let mut served = Vec::new();
+
+        for (file, sha256) in listed_files(path, release) {
+            let uri = format!("/deb/myrepo/{}", by_hash_path(&file, &sha256));
+
+            let body = body_bytes(send(&ctx.app, Method::GET, &uri, "").await).await;
+
+            served.push(Sha256Hex::of(&body) == sha256);
+        }
+
+        served
+    }
+
+    async fn first_state_after_a_second_publish(
+        ctx: &TestContext,
+        (query, dir): (&str, &str),
+        release: &str,
+    ) -> Vec<bool> {
+        let path = format!("{dir}{release}");
+
+        publish(ctx, "a", query).await;
+
+        let first = stored(ctx, &path).await;
+
+        publish(ctx, "b", query).await;
+
+        listed_are_served(ctx, &path, &first).await
+    }
+
+    #[tokio::test]
+    async fn a_hosted_inrelease_says_acquire_by_hash() {
+        let mut says = Vec::new();
+
+        for (query, dir) in [FLAT, STABLE] {
+            let ctx = create_test_context();
+
+            publish(&ctx, "a", query).await;
+
+            let body = stored(&ctx, &format!("{dir}InRelease")).await;
+
+            says.push(super::Release::parse(&body).unwrap().acquire_by_hash);
+        }
+
+        assert_eq!(says, [true, true]);
+    }
+
+    #[tokio::test]
+    async fn each_file_that_a_new_inrelease_lists_has_its_by_hash_copy() {
+        let mut served = Vec::new();
+
+        for (query, dir) in [FLAT, STABLE] {
+            let ctx = create_test_context();
+
+            let path = format!("{dir}InRelease");
+
+            publish(&ctx, "a", query).await;
+
+            served.extend(listed_are_served(&ctx, &path, &stored(&ctx, &path).await).await);
+        }
+
+        assert_eq!(served, [true; 4]);
+    }
+
+    #[tokio::test]
+    async fn a_flat_inrelease_is_whole_after_the_next_publish() {
+        let served =
+            first_state_after_a_second_publish(&create_test_context(), FLAT, "InRelease").await;
+
+        assert_eq!(served, [true; 2]);
+    }
+
+    #[tokio::test]
+    async fn a_distribution_inrelease_is_whole_after_the_next_publish() {
+        let served =
+            first_state_after_a_second_publish(&create_test_context(), STABLE, "InRelease").await;
+
+        assert_eq!(served, [true; 2]);
+    }
+
+    async fn copies_of(ctx: &TestContext, path: &str) -> Vec<String> {
+        listed_files(path, &stored(ctx, path).await)
+            .iter()
+            .map(|(file, sha256)| by_hash_path(file, sha256))
+            .collect()
+    }
+
+    async fn all_stored(ctx: &TestContext, copies: &[String]) -> bool {
+        let mut stored = true;
+
+        for copy in copies {
+            let key = format!("deb/myrepo/{copy}");
+
+            stored &= ctx.state.storage.stat(&key).await.is_some();
+        }
+
+        stored
+    }
+
+    async fn none_stored(ctx: &TestContext, copies: &[String]) -> bool {
+        let mut none = true;
+
+        for copy in copies {
+            none &= !all_stored(ctx, std::slice::from_ref(copy)).await;
+        }
+
+        none
+    }
+
+    #[tokio::test]
+    async fn a_third_publish_deletes_the_copies_of_the_first_and_keeps_those_of_the_second() {
+        for (query, dir) in [FLAT, STABLE] {
+            let ctx = create_test_context();
+
+            let path = format!("{dir}InRelease");
+
+            publish(&ctx, "a", query).await;
+
+            let first = copies_of(&ctx, &path).await;
+
+            publish(&ctx, "b", query).await;
+
+            let second = copies_of(&ctx, &path).await;
+
+            publish(&ctx, "c", query).await;
+
+            assert_eq!((first.len(), second.len()), (2, 2));
+            assert!(none_stored(&ctx, &first).await, "{path}");
+            assert!(all_stored(&ctx, &second).await, "{path}");
+            assert!(
+                all_stored(&ctx, &copies_of(&ctx, &path).await).await,
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsigned_flat_repo_deletes_the_copies_of_the_first_of_three_publishes() {
+        let ctx = create_test_context_with_config(|config| config.signing.enabled = false);
+
+        publish(&ctx, "a", "").await;
+
+        let first = copies_of(&ctx, "Release").await;
+
+        publish(&ctx, "b", "").await;
+
+        let second = copies_of(&ctx, "Release").await;
+
+        publish(&ctx, "c", "").await;
+
+        assert!(none_stored(&ctx, &first).await);
+        assert!(all_stored(&ctx, &second).await);
+    }
+
+    #[tokio::test]
+    async fn the_copies_of_a_flat_pin_stay() {
+        let ctx = create_test_context();
+
+        publish(&ctx, "a", "").await;
+
+        let pinned = copies_of(&ctx, "InRelease").await;
+
+        let read = send(&ctx.app, Method::GET, "/deb/myrepo/InRelease", "").await;
+
+        assert!(read.headers().contains_key("content-location"));
+
+        for name in ["b", "c", "d"] {
+            publish(&ctx, name, "").await;
+        }
+
+        assert!(all_stored(&ctx, &pinned).await);
+    }
+
+    #[tokio::test]
+    async fn a_repo_with_both_layouts_deletes_the_old_copies_of_each() {
+        let ctx = create_test_context();
+
+        publish(&ctx, "a", FLAT.0).await;
+
+        publish(&ctx, "b", STABLE.0).await;
+
+        let mut old = copies_of(&ctx, "InRelease").await;
+
+        old.extend(copies_of(&ctx, "dists/stable/InRelease").await);
+
+        for (name, query) in [("c", FLAT.0), ("d", STABLE.0), ("e", FLAT.0)] {
+            publish(&ctx, name, query).await;
+        }
+
+        let mut live = copies_of(&ctx, "InRelease").await;
+
+        live.extend(copies_of(&ctx, "dists/stable/InRelease").await);
+
+        assert_eq!((old.len(), live.len()), (4, 4));
+        assert!(none_stored(&ctx, &old).await);
+        assert!(all_stored(&ctx, &live).await);
+    }
+
+    async fn published_files(ctx: &TestContext) -> Vec<(String, Bytes)> {
+        let mut files = Vec::new();
+
+        for key in ctx.state.storage.list("deb/myrepo/").await.unwrap() {
+            if key.contains("Release") || key.contains("Packages") || key.contains("/by-hash/") {
+                files.push((key.clone(), ctx.state.storage.get(&key).await.unwrap()));
+            }
+        }
+
+        files.sort();
+
+        files
+    }
+
+    #[tokio::test]
+    async fn a_publish_that_cannot_read_the_replaced_release_fails_and_changes_no_index_file() {
+        for (query, dir) in [FLAT, STABLE] {
+            for release in ["InRelease", "Release"] {
+                let (storage, outage) = outage_storage();
+
+                let ctx = create_test_context_with_storage(storage);
+
+                for name in ["a", "b"] {
+                    publish(&ctx, name, query).await;
+                }
+
+                let before = published_files(&ctx).await;
+
+                outage.fail_reads_of(&format!("myrepo/{dir}{release}"));
+
+                let uri = format!("/deb/myrepo/pool/c.deb{query}");
+
+                let package = super::test_fixtures::build_deb("c", "1.0");
+
+                let response = send(&ctx.app, Method::PUT, &uri, package).await;
+
+                outage.end();
+
+                assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(published_files(&ctx).await, before, "{dir}{release}");
+
+                publish(&ctx, "c", query).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn each_write_that_cannot_read_the_replaced_release_answers_500() {
+        let (storage, outage) = outage_storage();
+
+        let ctx = create_test_context_with_storage(storage);
+
+        for name in ["a", "b"] {
+            publish(&ctx, name, "").await;
+        }
+
+        let transaction = "/deb/myrepo/-/transactions/t1";
+
+        send(&ctx.app, Method::POST, transaction, "").await;
+
+        let staged = send_with_headers(
+            &ctx.app,
+            Method::PUT,
+            "/deb/myrepo/pool/c.deb",
+            vec![("x-nora-transaction", "t1")],
+            super::test_fixtures::build_deb("c", "1.0"),
+        )
+        .await;
+
+        assert_eq!(staged.status(), StatusCode::CREATED);
+
+        let before = published_files(&ctx).await;
+
+        let commit = format!("{transaction}/commit");
+
+        let writes = [
+            (Method::POST, commit.as_str()),
+            (Method::POST, "/deb/myrepo/-/reindex"),
+            (Method::DELETE, "/deb/myrepo/pool/a.deb"),
+        ];
+
+        outage.fail_reads_of("/InRelease");
+
+        let mut answers = Vec::new();
+
+        for (method, uri) in writes {
+            answers.push(send(&ctx.app, method, uri, "").await.status());
+        }
+
+        outage.end();
+
+        assert_eq!(answers, [StatusCode::INTERNAL_SERVER_ERROR; 3]);
+        assert_eq!(published_files(&ctx).await, before);
+
+        let committed = send(&ctx.app, Method::POST, &commit, "").await;
+
+        assert_eq!(committed.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_publish_replaces_a_release_that_fails_its_hash_check() {
+        for (query, dir) in [FLAT, STABLE] {
+            let ctx = create_test_context();
+
+            publish(&ctx, "a", query).await;
+
+            let paths = ["InRelease", "Release"].map(|release| format!("{dir}{release}"));
+
+            let old = copies_of(&ctx, &paths[0]).await;
+
+            for path in &paths {
+                let key = format!("deb/myrepo/{path}");
+
+                std::fs::write(ctx._tempdir.path().join(&key), b"damaged").unwrap();
+
+                let read = ctx.state.storage.get(&key).await;
+
+                assert!(matches!(read, Err(StorageError::IntegrityViolation)));
+            }
+
+            publish(&ctx, "b", query).await;
+
+            for path in &paths {
+                let release = stored(&ctx, path).await;
+
+                assert_eq!(listed_are_served(&ctx, path, &release).await, [true; 2]);
+            }
+
+            assert!(none_stored(&ctx, &old).await, "{dir}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_publish_with_no_release_to_replace_deletes_the_old_copies() {
+        for (query, dir) in [FLAT, STABLE] {
+            let ctx = create_test_context();
+
+            publish(&ctx, "a", query).await;
+
+            let old = copies_of(&ctx, &format!("{dir}InRelease")).await;
+
+            for release in ["InRelease", "Release"] {
+                let key = format!("deb/myrepo/{dir}{release}");
+
+                ctx.state.storage.delete(&key).await.unwrap();
+            }
+
+            publish(&ctx, "b", query).await;
+
+            assert!(none_stored(&ctx, &old).await, "{dir}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_package_in_the_by_hash_directory_of_a_flat_repo_stays() {
+        let ctx = create_test_context();
+
+        let uri = "/deb/myrepo/by-hash/SHA256/x.deb";
+
+        let body = super::test_fixtures::build_deb("x", "1.0");
+
+        send(&ctx.app, Method::PUT, uri, body.clone()).await;
+
+        for name in ["a", "b", "c"] {
+            publish(&ctx, name, "").await;
+        }
+
+        let served = send(&ctx.app, Method::GET, uri, "").await;
+
+        assert_eq!(body_bytes(served).await, body);
+    }
+
+    #[tokio::test]
+    async fn an_unsigned_release_is_whole_after_the_next_publish() {
+        let ctx = create_test_context_with_config(|config| config.signing.enabled = false);
+
+        let served = first_state_after_a_second_publish(&ctx, STABLE, "Release").await;
+
+        assert_eq!(served, [true; 2]);
+    }
+
+    #[tokio::test]
+    async fn the_inrelease_of_a_removed_distribution_is_whole_after_the_removal() {
+        let ctx = create_test_context();
+
+        publish(&ctx, "a", STABLE.0).await;
+
+        let path = "dists/stable/InRelease";
+
+        let last = stored(&ctx, path).await;
+
+        send(&ctx.app, Method::DELETE, "/deb/myrepo/pool/a.deb", "").await;
+
+        assert_eq!(listed_are_served(&ctx, path, &last).await, [true; 2]);
+    }
+
+    #[tokio::test]
+    async fn a_rebuild_writes_by_hash_then_release_then_inrelease() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let (storage, probe) = mutation_probe(dir.path().to_str().unwrap());
+
+        let ctx = create_test_context_with_storage(storage);
+
+        publish(&ctx, "a", STABLE.0).await;
+
+        let mutations = probe.mutations().await;
+
+        let mut order: Vec<&str> = mutations
+            .iter()
+            .filter(|(operation, key)| *operation == "put" && key.contains("/dists/"))
+            .filter_map(|(_, key)| {
+                ["by-hash", "Release.gpg", "InRelease", "Release"]
+                    .into_iter()
+                    .find(|part| key.contains(part))
+            })
+            .collect();
+
+        order.dedup();
+
+        assert_eq!(order, ["by-hash", "Release", "Release.gpg", "InRelease"]);
     }
 }
 

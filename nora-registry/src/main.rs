@@ -342,8 +342,8 @@ fn print_retention_skipped(result: &retention::RetentionResult) {
 }
 
 /// The line the retention scheduler logs when a pass ends, and whether the pass was complete:
-/// incomplete when it left a registry alone because a listing failed or a version because
-/// its age was unknown, both named.
+/// incomplete when it left a registry alone because a listing failed, a repository because a
+/// stopped commit was not completed, or a version because its age was unknown, each named.
 fn retention_done_line(result: &retention::RetentionResult) -> (bool, String) {
     let totals = format!(
         "{:.1}s — {}, {} keys, {} bytes freed",
@@ -362,6 +362,9 @@ fn retention_done_line(result: &retention::RetentionResult) -> (bool, String) {
             retention::Skipped::Registry(registry, why) => {
                 Some(format!("{} ({why})", registry.as_str()))
             }
+            retention::Skipped::Repository { name, error } => Some(format!(
+                "{name} (a stopped commit was not completed: {error})"
+            )),
             retention::Skipped::Version(_) => None,
         })
         .chain(match result.skipped_versions().count() {
@@ -379,19 +382,29 @@ fn retention_done_line(result: &retention::RetentionResult) -> (bool, String) {
 }
 
 /// The lines `retention-plan` and `retention-apply` print about what the run left alone: the
-/// registries a listing of which failed, and the versions of unknown age, kept by this
-/// pass. Both counts are printed even when they are nothing.
+/// registries a listing of which failed, the repositories a stopped commit of which was not
+/// completed, and the versions of unknown age, kept by this pass. Each count is printed even
+/// when it is nothing.
 fn retention_skipped_lines(result: &retention::RetentionResult) -> Vec<String> {
     let registries = result
         .skipped
         .iter()
         .filter(|s| matches!(s, retention::Skipped::Registry(..)))
         .count();
+    let repositories = result
+        .skipped
+        .iter()
+        .filter(|s| matches!(s, retention::Skipped::Repository { .. }))
+        .count();
     let versions = result.skipped_versions().count();
     let mut lines = vec![
         format!(
             "  Registries skipped: {registries} (a listing failed; nothing of them deleted from \
              the failure on)"
+        ),
+        format!(
+            "  Repositories skipped: {repositories} (a stopped commit was not completed; nothing \
+             of them deleted)"
         ),
         format!("  Versions skipped:   {versions} (age unknown, kept by this pass)"),
     ];
@@ -4321,6 +4334,8 @@ async fn run_server(
 /// Cadence of the maintenance loop.
 const MAINTENANCE_PERIOD: std::time::Duration = std::time::Duration::from_secs(30);
 
+const TRANSACTION_TICKS: u64 = 60 * 60 / MAINTENANCE_PERIOD.as_secs();
+
 /// The supervisor of the server's long-lived tasks, and the maintenance loop's heartbeat it
 /// reads: stalled after `server.maintenance_stall_secs` without a completed tick.
 /// The server and the test router both get them here: the process's one
@@ -4360,6 +4375,7 @@ struct MaintenanceWork {
     token_flush: supervise::Detached,
     /// The store's size and the per-registry gauges: a whole listing, as long as it takes.
     storage_size: supervise::Detached,
+    package_transactions: supervise::Detached,
 }
 
 impl MaintenanceWork {
@@ -4367,6 +4383,7 @@ impl MaintenanceWork {
         Self {
             token_flush: tasks.detached("token_flush"),
             storage_size: tasks.detached("storage_size"),
+            package_transactions: tasks.detached("package_transactions"),
         }
     }
 }
@@ -4465,6 +4482,13 @@ async fn maintenance_tick(state: &AppState, tick_count: u64, work: &MaintenanceW
             refresh_artifact_gauges(&repo_index, &storage, &enabled).await;
         });
         metrics::UPTIME_SECONDS.set(state.start_time.elapsed().as_secs() as i64);
+    }
+
+    if tick_count % TRANSACTION_TICKS == 1 {
+        let state = state.clone();
+        work.package_transactions.start(async move {
+            registry::transaction::maintain(&state, datetime::now_unix()).await;
+        });
     }
 
     // Every tick, the boot tick included so readiness is known before the first probe:
@@ -5428,6 +5452,31 @@ mod maintenance_storage_tests {
         let ok = ready_becomes(&ctx.app, StatusCode::OK, 150).await;
         assert_eq!(ok, StatusCode::OK, "the disk answers again");
         assert_eq!(ctx.state.tasks.failing(), None);
+    }
+
+    #[tokio::test]
+    async fn the_first_tick_maintains_the_package_transactions() {
+        let ctx = crate::test_helpers::create_test_context();
+        let state = format!(
+            "{}rpm/myrepo/build-42/expired.json",
+            crate::registry::transaction::PREFIX
+        );
+        let storage = &ctx.state.storage;
+        storage
+            .put(&state, br#"{"state":"expired","at":0}"#)
+            .await
+            .unwrap();
+        let work = super::MaintenanceWork::new(&ctx.state.tasks);
+
+        super::maintenance_tick(&ctx.state, 1, &work).await;
+
+        for _ in 0..50 {
+            if storage.stat(&state).await.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(storage.stat(&state).await.is_none());
     }
 
     /// A tick cut while the token `last_used` flush runs (its deadline can fall at any await)
@@ -6812,11 +6861,12 @@ mod cleanup_pass_tests {
         assert!(lines.contains("from the failure on"), "{lines}");
     }
 
-    /// The retention scheduler's line and the CLI's lines name both kinds of skip: a registry a
-    /// listing of which failed, with why, and the versions of unknown age, by rule. A clean pass
-    /// says complete, and the CLI prints both counts at zero.
+    /// The retention scheduler's line and the CLI's lines name each kind of skip: a registry a
+    /// listing of which failed, with why, a repository a stopped commit of which was not
+    /// completed, with why, and the versions of unknown age, by rule. A clean pass says complete,
+    /// and the CLI prints each count at zero.
     #[test]
-    fn retention_lines_name_both_kinds_of_skip() {
+    fn retention_lines_name_each_kind_of_skip() {
         let mut result = retention::RetentionResult {
             planned: 2,
             deleted_keys: 3,
@@ -6839,6 +6889,10 @@ mod cleanup_pass_tests {
             "{lines:?}"
         );
         assert!(
+            lines.iter().any(|l| l.contains("Repositories skipped: 0")),
+            "{lines:?}"
+        );
+        assert!(
             lines.iter().any(|l| l.contains("Versions skipped:   0")),
             "{lines:?}"
         );
@@ -6851,6 +6905,10 @@ mod cleanup_pass_tests {
                     detail: "the store directory go/m could not be read".to_string(),
                 },
             ),
+            retention::Skipped::Repository {
+                name: "rpm:myrepo".to_string(),
+                error: "list .nora-txn/rpm/myrepo/: timed out".to_string(),
+            },
             retention::Skipped::Version(retention::SkippedVersion {
                 group: "docker:app".to_string(),
                 version: "v1".to_string(),
@@ -6864,10 +6922,19 @@ mod cleanup_pass_tests {
             "{line}"
         );
         assert!(line.contains("go (listing go/ failed"), "{line}");
+        assert!(
+            line.contains(
+                "rpm:myrepo (a stopped commit was not completed: list .nora-txn/rpm/myrepo/: timed out)"
+            ),
+            "{line}"
+        );
         assert!(line.contains("1 versions (age unknown"), "{line}");
         let lines = retention_skipped_lines(&result).join("\n");
         for says in [
             "Registries skipped: 1",
+            "Repositories skipped: 1",
+            "repository `rpm:myrepo`",
+            "list .nora-txn/rpm/myrepo/: timed out",
             "Versions skipped:   1",
             "registry `go`",
             "listing go/ failed",

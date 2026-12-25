@@ -463,12 +463,13 @@ A name in `[rpm.proxies]` can be a pattern, for upstream repos whose names are n
   patterns.
 - A pattern matches only a name of letters, digits and `- _ . + ~ :` with no `..`.
 - Each name a pattern matches is a proxied repo, so it is read-only. NORA does not start (exit code
-  78) when a pattern matches a stored repo that holds uploaded packages, and names the table, the
-  pattern and the repos. Rename the pattern, or add an exact entry for each name that the proxy is
-  to take over: an exact entry is not checked, the repo becomes read-only, and its stored files are
-  served as the cache of the proxy.
-- For that check NORA lists the stored rpm or deb files once at start, only when the table has a
-  pattern. When the listing fails, NORA does not start (exit code 1).
+  78) when a pattern matches a stored repo that holds uploaded packages or a transaction that is open
+  or whose commit stopped, and names the table, the pattern and the repos. Rename the pattern, or
+  add an exact entry for each name that the proxy is to take over: an exact entry is not checked,
+  the repo becomes read-only, and its stored files are served as the cache of the proxy. Commit or
+  abort its transactions first: a proxied repo has none, so what is left of them stays in storage.
+- For that check NORA lists the stored rpm or deb files and the transactions of that format once at
+  start, only when the table has a pattern. When a listing fails, NORA does not start (exit code 1).
 - All names of one pattern share one rate-limit window (an upstream `429`), and
   `nora mirror rpm --repo` takes a name that the pattern matches, not the pattern.
 
@@ -487,6 +488,7 @@ A name in `[rpm.proxies]` can be a pattern, for upstream repos whose names are n
 | Public key (`repodata/repomd.xml.key`) | Full | Armored, for `gpgkey=`; key auto-generated at first boot |
 | Package signatures (`gpgcheck=1`) | — | Packages are stored as uploaded; NORA signs metadata, not packages |
 | Reconcile (`POST {repo}/-/reindex`) | Full | Heals out-of-band storage changes: drops orphan metadata, adopts added packages, rebuilds + re-signs repodata |
+| Package transactions (`{repo}/-/transactions/{id}`) | Full | Hosted repos only: many packages, published together with one index rebuild. See below |
 | Upstream proxy | Full | Per-repo pull-through via `[rpm.proxies]`; digest quarantine via `[curation.rpm]`. A package is never held in memory to read or serve it: a missing one is downloaded whole to a temp file, stored, then streamed from storage with its pin checked, and parallel requests for it share one download. A package above `rpm.max_file_size` is 413 and not stored; a package the store refuses to write is served from the downloaded file. If the temp file cannot be created, the package is streamed from the upstream and not stored, and the stream breaks off at `rpm.max_file_size`; with digest quarantine on, that request is 500. An upstream `429` for a file NORA holds no copy of is answered `429` with `Retry-After`, and that upstream is not asked again until then; a stale metadata copy is still served. The window is each configured upstream's, so a rate limit on one repo's mirror does not answer for another repo; the circuit breaker stays one for the format. dnf (Fedora 41) makes its four attempts at once either way and names the status; NORA asks the upstream once for all of them (measured through NORA). `rpm.upstream_429_retryable = false` (`NORA_RPM_UPSTREAM_429_RETRYABLE`) answers `404`, as 1.4.14 did (#1325) |
 | Offline mirror | Full | `nora mirror rpm --repo <name> [--arch x86_64,noarch]` warms the full package set |
 | Removal of an empty repo | Full | Hosted repos only, off by default: a retention rule with `remove_empty = true`. See below |
@@ -545,6 +547,42 @@ Limits:
   nobody read has no pin. The first read of a state waits for a publish of the repo in progress.
 - Hosted repo: a retention rule with `remove_empty = true` removes the pins with the repo.
 - An upload or a delete whose path starts with `@sha256:` is `400`.
+
+Package transactions. Each upload rebuilds the index, so a client can read a repo that has only a
+part of a build. With a transaction, the index names all packages of the build or none:
+
+```bash
+repo=http://nora:4000/rpm/myrepo
+curl -f -u user:pass -X POST "$repo/-/transactions/build-42"
+curl -f -u user:pass -H 'X-Nora-Transaction: build-42' -T a.rpm "$repo/a.rpm"
+curl -f -u user:pass -H 'X-Nora-Transaction: build-42' -T b.rpm "$repo/b.rpm"
+curl -f -u user:pass -X POST "$repo/-/transactions/build-42/commit"
+```
+
+- The client chooses the id: 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`, with no
+  `.` first and no `..`. An id belongs to one repo.
+- Before the commit, no index and no download has the packages. A `HEAD` of a package path with the
+  header `X-Nora-Transaction` is `200` when the package is in that transaction or published.
+- The commit answers `{"packages": 2}`. A repeated commit gets the same answer, so a client can
+  retry it. When the server stops during a commit, the next upload, delete or reindex of the repo,
+  a repeated commit or the hourly maintenance completes it.
+- An upload in a transaction to a path that is already published is `409`. When two transactions
+  have the same path, the first commit wins and the second leaves that package as it is. An upload
+  with no header replaces a package, as before.
+- An upload with an id that is not open is `404`; with an id that is committed or expired it is
+  `410`.
+- `DELETE {repo}/-/transactions/{id}` removes an open transaction. A committed one is `409`.
+- A transaction with no open and no upload for 24 hours expires, and its packages are removed. NORA
+  remembers a committed or expired id for 30 days; after that the id is free.
+- The packages of a transaction use storage below `.nora-txn/`; backup carries them. Reindex and
+  retention do not see them.
+- During a commit, a client that knows the path of a package can get it before the index names it.
+  In a deb repo each distribution has its own index, and the indexes change one after the other.
+- An index rebuild of a deb repo writes `InRelease` last, and that one write shows the new state to
+  apt. `Release` and `Release.gpg` are two writes: a client that reads this detached pair during a
+  rebuild can get a signature that does not match, and its retry succeeds.
+- A repo in `[rpm.proxies]` or `[deb.proxies]` has no transactions: `409`.
+- Paths below `-/` are reserved: an upload or a delete of a package there is `400`.
 
 Removal of an empty repo. Retention deletes packages and rebuilds the index, so a repo whose last
 package is gone stays as an empty one. A rule with `remove_empty = true` removes it:
@@ -621,7 +659,8 @@ rules of `[rpm.proxies]` above.
 | `InRelease` (clearsigned) / `Release.gpg` (detached) | Full | Signed on every regeneration (per distribution in the structured layout); verify via `signed-by` |
 | Public key (`pubkey.gpg`) | Full | Armored, for the `signed-by` keyring; key auto-generated at first boot |
 | Reconcile (`POST {repo}/-/reindex`) | Full | Heals out-of-band storage changes: drops orphan metadata, adopts added packages (into the flat layout — placement is upload-time intent), rebuilds + re-signs indexes |
-| by-hash | Partial | A signed hosted repo stores `by-hash/SHA256/{sha256}` copies of the index files of each `InRelease` it keeps for a pin, and does not say `Acquire-By-Hash`; index files are served `Cache-Control: no-cache`. A proxied repo serves the upstream's by-hash files from the store (see below) |
+| Package transactions (`{repo}/-/transactions/{id}`) | Full | Hosted repos only: many packages, published together with one index rebuild. A package keeps the `distribution` and `component` of its upload. The rules are those of [RPM](#rpm-yumdnf) |
+| by-hash | Full | A hosted repo says `Acquire-By-Hash: yes` and stores a `by-hash/SHA256/{sha256}` copy of each index file before the `Release` that lists it, so a client that has the `InRelease` from before a publish still gets the files it lists (see below). SHA256 only. Index files are served `Cache-Control: no-cache`. A proxied repo serves the upstream's by-hash files from the store (see below) |
 | Translations / Contents indexes | — | Not generated (proxied repos pass them through) |
 | Upstream proxy | Full | Per-repo pull-through via `[deb.proxies]`; digest quarantine via `[curation.deb]`. A package is never held in memory to read or serve it: a missing one is downloaded whole to a temp file, stored, then streamed from storage with its pin checked, and parallel requests for it share one download. A package above `deb.max_file_size` is 413 and not stored; a package the store refuses to write is served from the downloaded file. If the temp file cannot be created, the package is streamed from the upstream and not stored, and the stream breaks off at `deb.max_file_size`; with digest quarantine on, that request is 500. An upstream `429` for a file NORA holds no copy of is answered `429` with `Retry-After`, and that upstream is not asked again until then; a stale metadata copy is still served. The window is each configured upstream's, so a rate limit on one repo's mirror does not answer for another repo; the circuit breaker stays one for the format. apt (2.6, 2.8) retries the `429` three times, 1, 2 and 4 seconds apart, and fails at once on a `404` (measured through NORA). `deb.upstream_429_retryable = false` (`NORA_DEB_UPSTREAM_429_RETRYABLE`) answers `404`, as 1.4.14 did (#1325) |
 | Offline mirror | Full | `nora mirror deb --repo <name> [--dist <dist>] [--component main] [--arch amd64]` warms the full package set |
@@ -631,9 +670,9 @@ rules of `[rpm.proxies]` above.
 Pinned repo state. Each `InRelease` NORA serves to a `GET` is kept by its sha256 and its
 path. For a proxied repo, an index file named `by-hash/{algorithm}/{hash}` is read from the
 store with no upstream request; under `SHA256`, fetched bytes that do not match the name are
-`502` and not stored. For a hosted repo, the first keep of a state also stores a
-`by-hash/SHA256/{sha256}` copy of each index file the `InRelease` lists whose stored bytes
-match. A client that pins a repo state:
+`502` and not stored. For a hosted repo, each index rebuild stores the
+`by-hash/SHA256/{sha256}` copies, and the first keep of a state stores those that are missing
+and whose stored bytes match. A client that pins a repo state:
 
 1. Gets `/deb/{repo}/dists/{suite}/InRelease` (`/deb/{repo}/InRelease` for a flat repo). The
    answer names the pinned path in
@@ -683,7 +722,10 @@ answers as `GET` does; `HEAD` of a listed file answers from the store and fetche
   for, so a client that pins a state reads it soon after NORA served the `InRelease`.
 - Nothing is pruned (#1412): kept `InRelease` copies and by-hash files stay in storage, and proxy-cache
   eviction leaves by-hash files. A rebuild of a hosted repo deletes no by-hash file that a kept
-  `InRelease` names.
+  `InRelease` or the one it replaces names, and deletes each other `by-hash/SHA256/{sha256}` copy.
+  When it cannot read the `Release` or `InRelease` that it replaces, it fails with `500` before it
+  writes or deletes an index file. One whose bytes do not match its stored sha256 names no file: the
+  rebuild replaces it.
 - Hosted repo: a pin holds the `InRelease` and the index files it lists, not the packages. A
   package is the current one: a package deleted or replaced since is `404` or the new bytes.
 - Hosted repo: a state is kept when a client reads its `InRelease` with `GET`. A state that
