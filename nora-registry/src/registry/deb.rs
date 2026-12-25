@@ -27,7 +27,7 @@
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
-use crate::config::registry::RepoProxyEntry;
+use crate::config::registry::{repo_upstream, RepoUpstream};
 use crate::config::UpstreamAuth;
 use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
 use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
@@ -721,7 +721,7 @@ async fn upload(
     if !state.config.deb.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if state.config.deb.proxies.contains_key(&repo) {
+    if repo_upstream(&state.config.deb.proxies, &repo).is_some() {
         return proxied_repo_conflict();
     }
     if let Err(msg) = validate_package_path(&repo, &path) {
@@ -1026,7 +1026,7 @@ impl Pinned {
 async fn pinned_inrelease(
     state: &AppState,
     repo: &str,
-    entry: &RepoProxyEntry,
+    entry: &RepoUpstream<'_>,
     digest: &Sha256Hex,
     path: &str,
 ) -> Result<Bytes, Response> {
@@ -1037,7 +1037,7 @@ async fn pinned_inrelease(
 async fn pinned_get(
     state: &AppState,
     repo: &str,
-    entry: &RepoProxyEntry,
+    entry: &RepoUpstream<'_>,
     digest: &Sha256Hex,
     path: &str,
 ) -> Response {
@@ -1059,7 +1059,7 @@ async fn pinned_get(
 async fn listed_get(
     state: &AppState,
     repo: &str,
-    entry: &RepoProxyEntry,
+    entry: &RepoUpstream<'_>,
     digest: &Sha256Hex,
     path: &str,
     listed: Listed,
@@ -1093,7 +1093,12 @@ async fn listed_get(
     }
 }
 
-async fn proxied_get(state: &AppState, repo: &str, entry: &RepoProxyEntry, path: &str) -> Response {
+async fn proxied_get(
+    state: &AppState,
+    repo: &str,
+    entry: &RepoUpstream<'_>,
+    path: &str,
+) -> Response {
     let Some(file) = proxy_file(state, repo, entry, path) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -1158,14 +1163,14 @@ fn proxied_path_ok(repo: &str, path: &str) -> bool {
     crate::registry::deb_upstream_path_ok(path) && stored_path_ok(repo, path)
 }
 
-fn upstream_url(entry: &RepoProxyEntry, path: &str) -> String {
+fn upstream_url(entry: &RepoUpstream<'_>, path: &str) -> String {
     format!("{}/{}", entry.url().trim_end_matches('/'), path)
 }
 
 fn proxy_file<'a>(
     state: &'a AppState,
     repo: &str,
-    entry: &'a RepoProxyEntry,
+    entry: &'a RepoUpstream<'a>,
     path: &str,
 ) -> Option<crate::registry::RepoProxyFile<'a>> {
     proxied_path_ok(repo, path).then(|| upstream_file(state, repo, entry, path))
@@ -1174,7 +1179,7 @@ fn proxy_file<'a>(
 fn upstream_file<'a>(
     state: &'a AppState,
     repo: &str,
-    entry: &'a RepoProxyEntry,
+    entry: &'a RepoUpstream<'a>,
     path: &str,
 ) -> crate::registry::RepoProxyFile<'a> {
     crate::registry::RepoProxyFile {
@@ -1187,7 +1192,11 @@ fn upstream_file<'a>(
         auth: entry.auth().map(UpstreamAuth::Basic),
         timeout_secs: state.config.deb.proxy_timeout,
         content_type: content_type(path),
-        rate_limited_upstream: state.config.deb.upstream_429_retryable.then(|| entry.url()),
+        rate_limited_upstream: state
+            .config
+            .deb
+            .upstream_429_retryable
+            .then(|| entry.configured_url()),
     }
 }
 
@@ -1203,7 +1212,7 @@ async fn download(
     // Pull-through repo: every path (including dists/ indexes and pubkey.gpg,
     // which are server-generated only for hosted repos) proxies to the
     // configured upstream. Packages are immutable; metadata is TTL-bounded.
-    if let Some(entry) = state.config.deb.proxies.get(&repo) {
+    if let Some(entry) = &repo_upstream(&state.config.deb.proxies, &repo) {
         return match RepoPath::parse(&path) {
             Some(RepoPath::Live(path)) => proxied_get(&state, &repo, entry, path).await,
             Some(RepoPath::Pinned(digest, rest)) => {
@@ -1338,7 +1347,7 @@ async fn check_exists(
         return StatusCode::NOT_FOUND.into_response();
     }
     let path = strip_flat_prefix(&path).to_string();
-    let upstream = state.config.deb.proxies.get(&repo);
+    let upstream = &repo_upstream(&state.config.deb.proxies, &repo);
     let path = match RepoPath::parse(&path) {
         Some(RepoPath::Live(path)) => path,
         Some(RepoPath::Pinned(digest, rest)) => {
@@ -1393,7 +1402,7 @@ async fn check_exists(
 async fn pinned_head(
     state: &AppState,
     repo: &str,
-    entry: &RepoProxyEntry,
+    entry: &RepoUpstream<'_>,
     digest: &Sha256Hex,
     path: &str,
 ) -> Result<Option<Response>, Response> {
@@ -1434,7 +1443,7 @@ async fn delete_package(
     if !state.config.deb.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if state.config.deb.proxies.contains_key(&repo) {
+    if repo_upstream(&state.config.deb.proxies, &repo).is_some() {
         return proxied_repo_conflict();
     }
     if let Err(msg) = validate_package_path(&repo, &path) {
@@ -1504,7 +1513,7 @@ async fn reindex(
     if repo.is_empty() || !repo.is_ascii() || repo.contains('/') || repo.starts_with('.') {
         return (StatusCode::BAD_REQUEST, "Invalid repository name").into_response();
     }
-    if state.config.deb.proxies.contains_key(&repo) {
+    if repo_upstream(&state.config.deb.proxies, &repo).is_some() {
         return proxied_repo_conflict();
     }
     if enforce_namespace_scope(&authority, &repo).is_err() {

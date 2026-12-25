@@ -7,7 +7,7 @@ use super::{
     Skipped,
 };
 use crate::{
-    config::{RepoProxyEntry, RetentionRule},
+    config::{registry::repo_upstream, RepoProxyEntry, RetentionRule},
     registry::keys_as_read,
     registry_type::RegistryType,
     storage::{Storage, StorageError},
@@ -186,7 +186,7 @@ impl Hosting<'_> {
     }
 
     fn may_remove(&self, rules: &[RetentionRule], repo: &str) -> bool {
-        !self.proxies.contains_key(repo)
+        repo_upstream(self.proxies, repo).is_none()
             && find_matching_rule(
                 rules,
                 self.registry.as_str(),
@@ -501,14 +501,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_proxied_repository_the_glob_names_is_never_removed() {
-        for layout in LAYOUTS {
+        let names = |layout| ["up~stream", "up~*"].map(|name| (layout, name));
+        for (layout, name) in LAYOUTS.into_iter().flat_map(names) {
             for ctx in [create_test_context(), create_test_context_in_memory(|_| {})] {
                 let proxy = "up~stream";
                 let key = format!("{}/{proxy}/{}", layout.registry(), layout.index());
                 ctx.state.storage.put(&key, b"cached").await.unwrap();
                 let proxies = BTreeMap::from([(
-                    proxy.to_string(),
-                    RepoProxyEntry::Simple("https://up.example.com".into()),
+                    name.to_string(),
+                    RepoProxyEntry::Simple("https://up.example.com/{repo}".into()),
                 )]);
                 let rules = [rule(layout.registry(), Some("up~stream/*"), None, true)];
                 let as_proxy = match layout {
