@@ -30,7 +30,9 @@ use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::config::registry::{repo_upstream, RepoProxyEntry, RepoUpstream};
 use crate::config::{Config, UpstreamAuth};
 use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
-use crate::registry::transaction::{self, HostedRegistry, StagedPackage, TransactionId};
+use crate::registry::transaction::{
+    self, HostedRegistry, PackageRecord, StagedPackage, TransactionId,
+};
 use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
 use crate::registry_type::RegistryType;
 use crate::signing::RepoSigner;
@@ -73,6 +75,8 @@ pub(crate) struct Deb;
 impl HostedRegistry for Deb {
     const REGISTRY: RegistryType = RegistryType::Deb;
 
+    type Record = PkgRecord;
+
     fn enabled(config: &Config) -> bool {
         config.deb.enabled
     }
@@ -83,6 +87,10 @@ impl HostedRegistry for Deb {
 
     fn package_key(repo: &str, path: &str) -> String {
         package_key(repo, path)
+    }
+
+    fn sidecar_prefix(repo: &str) -> String {
+        sidecar_prefix(repo)
     }
 
     fn sidecar_key(repo: &str, path: &str) -> String {
@@ -121,8 +129,12 @@ fn package_key(repo: &str, path: &str) -> String {
     format!("deb/{repo}/{path}")
 }
 
+fn sidecar_prefix(repo: &str) -> String {
+    format!("deb/{repo}/{META_DIR}/")
+}
+
 fn sidecar_key(repo: &str, path: &str) -> String {
-    format!("deb/{repo}/{META_DIR}/{path}.json")
+    format!("{}{path}.json", sidecar_prefix(repo))
 }
 
 fn release_key(repo: &str) -> String {
@@ -351,7 +363,7 @@ fn control_field<'a>(control: &'a str, name: &str) -> Option<&'a str> {
 /// Everything the Packages index needs for one package: the verbatim control
 /// paragraph plus the fields computed from the uploaded bytes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PkgRecord {
+pub(crate) struct PkgRecord {
     package: String,
     version: String,
     arch: String,
@@ -365,6 +377,20 @@ struct PkgRecord {
     sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     placement: Option<Placement>,
+}
+
+impl PackageRecord for PkgRecord {
+    fn path(&self) -> &str {
+        &self.filename
+    }
+
+    fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    fn copied_at(self, _now: u64) -> Self {
+        self
+    }
 }
 
 impl PkgRecord {
@@ -565,8 +591,8 @@ pub(crate) async fn regenerate_indexes(
 ) -> Result<(), String> {
     transaction::complete_committed::<Deb>(storage, repo).await?;
 
-    let meta_prefix = format!("deb/{repo}/{META_DIR}/");
-    let mut pkgs: Vec<PkgRecord> = super::read_json_sidecars(storage, &meta_prefix).await?;
+    let mut pkgs: Vec<PkgRecord> =
+        super::read_json_sidecars(storage, &sidecar_prefix(repo)).await?;
     // Deterministic output: same package set → byte-identical indexes
     // (modulo the Release Date field).
     pkgs.sort_by(|a, b| {
@@ -4945,6 +4971,42 @@ mod by_hash_tests {
         let committed = send(&ctx.app, Method::POST, &commit, "").await;
 
         assert_eq!(committed.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_cannot_read_the_replaced_release_answers_500_and_a_repeated_one_ends_it() {
+        let (storage, outage) = outage_storage();
+
+        let ctx = create_test_context_with_storage(storage);
+
+        for name in ["a", "b"] {
+            publish(&ctx, name, "").await;
+        }
+
+        let package = super::test_fixtures::build_deb("c", "1.0");
+
+        send(&ctx.app, Method::PUT, "/deb/staging/pool/c.deb", package).await;
+
+        let copy = || {
+            let headers = vec![
+                ("x-nora-copy-source", "staging"),
+                ("x-nora-transaction", "t1"),
+            ];
+
+            send_with_headers(&ctx.app, Method::POST, "/deb/myrepo/-/copy", headers, "")
+        };
+
+        let before = published_files(&ctx).await;
+
+        outage.fail_reads_of("myrepo/InRelease");
+
+        let stopped = copy().await.status();
+
+        outage.end();
+
+        assert_eq!(stopped, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(published_files(&ctx).await, before);
+        assert_eq!(copy().await.status(), StatusCode::OK);
     }
 
     #[tokio::test]

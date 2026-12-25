@@ -22,7 +22,9 @@ use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::config::registry::{repo_upstream, RepoProxyEntry, RepoUpstream};
 use crate::config::{Config, UpstreamAuth};
 use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
-use crate::registry::transaction::{self, HostedRegistry, StagedPackage, TransactionId};
+use crate::registry::transaction::{
+    self, HostedRegistry, PackageRecord, StagedPackage, TransactionId,
+};
 use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
 use crate::registry_type::RegistryType;
 use crate::signing::RepoSigner;
@@ -66,6 +68,8 @@ pub(crate) struct Rpm;
 impl HostedRegistry for Rpm {
     const REGISTRY: RegistryType = RegistryType::Rpm;
 
+    type Record = PkgRecord;
+
     fn enabled(config: &Config) -> bool {
         config.rpm.enabled
     }
@@ -76,6 +80,10 @@ impl HostedRegistry for Rpm {
 
     fn package_key(repo: &str, path: &str) -> String {
         package_key(repo, path)
+    }
+
+    fn sidecar_prefix(repo: &str) -> String {
+        sidecar_prefix(repo)
     }
 
     fn sidecar_key(repo: &str, path: &str) -> String {
@@ -165,8 +173,12 @@ fn package_key(repo: &str, path: &str) -> String {
     format!("rpm/{repo}/{path}")
 }
 
+fn sidecar_prefix(repo: &str) -> String {
+    format!("rpm/{repo}/{META_DIR}/")
+}
+
 fn sidecar_key(repo: &str, path: &str) -> String {
-    format!("rpm/{repo}/{META_DIR}/{path}.json")
+    format!("{}{path}.json", sidecar_prefix(repo))
 }
 
 fn repomd_key(repo: &str) -> String {
@@ -251,7 +263,7 @@ struct ChangelogRecord {
 /// Everything primary/filelists/other.xml need for one package. Written at
 /// upload; a repodata rebuild only lists and reads these JSON sidecars.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PkgRecord {
+pub(crate) struct PkgRecord {
     name: String,
     epoch: u32,
     version: String,
@@ -282,6 +294,23 @@ struct PkgRecord {
     obsoletes: Vec<DepRecord>,
     files: Vec<FileRecord>,
     changelogs: Vec<ChangelogRecord>,
+}
+
+impl PackageRecord for PkgRecord {
+    fn path(&self) -> &str {
+        &self.href
+    }
+
+    fn sha256(&self) -> &str {
+        &self.pkgid
+    }
+
+    fn copied_at(self, now: u64) -> Self {
+        Self {
+            file_time: now,
+            ..self
+        }
+    }
 }
 
 fn dep_records(deps: Vec<rpm::Dependency>, drop_rpmlib: bool) -> Vec<DepRecord> {
@@ -722,8 +751,8 @@ pub(crate) async fn regenerate_repodata(
 ) -> Result<(), String> {
     transaction::complete_committed::<Rpm>(storage, repo).await?;
 
-    let meta_prefix = format!("rpm/{repo}/{META_DIR}/");
-    let mut pkgs: Vec<PkgRecord> = super::read_json_sidecars(storage, &meta_prefix).await?;
+    let mut pkgs: Vec<PkgRecord> =
+        super::read_json_sidecars(storage, &sidecar_prefix(repo)).await?;
     for p in &mut pkgs {
         p.arch = listed_arch(&p.arch, &p.sourcerpm).to_string();
     }

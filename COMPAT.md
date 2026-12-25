@@ -489,6 +489,7 @@ A name in `[rpm.proxies]` can be a pattern, for upstream repos whose names are n
 | Package signatures (`gpgcheck=1`) | — | Packages are stored as uploaded; NORA signs metadata, not packages |
 | Reconcile (`POST {repo}/-/reindex`) | Full | Heals out-of-band storage changes: drops orphan metadata, adopts added packages, rebuilds + re-signs repodata |
 | Package transactions (`{repo}/-/transactions/{id}`) | Full | Hosted repos only: many packages, published together with one index rebuild. See below |
+| Copy of a repo (`POST {repo}/-/copy`) | Full | Hosted repos only: all packages of another hosted rpm repo, copied on the server and published as one transaction. See below |
 | Upstream proxy | Full | Per-repo pull-through via `[rpm.proxies]`; digest quarantine via `[curation.rpm]`. A package is never held in memory to read or serve it: a missing one is downloaded whole to a temp file, stored, then streamed from storage with its pin checked, and parallel requests for it share one download. A package above `rpm.max_file_size` is 413 and not stored; a package the store refuses to write is served from the downloaded file. If the temp file cannot be created, the package is streamed from the upstream and not stored, and the stream breaks off at `rpm.max_file_size`; with digest quarantine on, that request is 500. An upstream `429` for a file NORA holds no copy of is answered `429` with `Retry-After`, and that upstream is not asked again until then; a stale metadata copy is still served. The window is each configured upstream's, so a rate limit on one repo's mirror does not answer for another repo; the circuit breaker stays one for the format. dnf (Fedora 41) makes its four attempts at once either way and names the status; NORA asks the upstream once for all of them (measured through NORA). `rpm.upstream_429_retryable = false` (`NORA_RPM_UPSTREAM_429_RETRYABLE`) answers `404`, as 1.4.14 did (#1325) |
 | Offline mirror | Full | `nora mirror rpm --repo <name> [--arch x86_64,noarch]` warms the full package set |
 | Removal of an empty repo | Full | Hosted repos only, off by default: a retention rule with `remove_empty = true`. See below |
@@ -560,7 +561,8 @@ curl -f -u user:pass -X POST "$repo/-/transactions/build-42/commit"
 ```
 
 - The client chooses the id: 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`, with no
-  `.` first and no `..`. An id belongs to one repo.
+  `.` first and no `..`. An id belongs to one repo, and it is for uploads or for one copy (see
+  below).
 - Before the commit, no index and no download has the packages. A `HEAD` of a package path with the
   header `X-Nora-Transaction` is `200` when the package is in that transaction or published.
 - The commit answers `{"packages": 2}`. A repeated commit gets the same answer, so a client can
@@ -583,6 +585,45 @@ curl -f -u user:pass -X POST "$repo/-/transactions/build-42/commit"
   rebuild can get a signature that does not match, and its retry succeeds.
 - A repo in `[rpm.proxies]` or `[deb.proxies]` has no transactions: `409`.
 - Paths below `-/` are reserved: an upload or a delete of a package there is `400`.
+
+Copy of a repo. A client that tested a build in one repo can publish the same packages in another
+one with no second upload:
+
+```bash
+curl -f -u user:pass -X POST -H 'X-Nora-Copy-Source: staging' -H 'X-Nora-Transaction: build-42' \
+  http://nora:4000/rpm/release/-/copy
+```
+
+- The call copies each package that the metadata of `staging` names to the same path in `release`,
+  and publishes them as the transaction `build-42` of `release`, with one index rebuild. The source
+  is a hosted repo of the same format on the same server, and the copy does not change its packages
+  or its index.
+- The answer is `{"packages": 2, "present": 1}`: two packages copied, and one that `release` had
+  with the same sha256.
+- A package that `release` has at the same path with other bytes makes the call `409`. The
+  transaction is removed, and nothing is copied.
+- One id is for uploads or for one copy. A copy with an id that is open for uploads, or that is of a
+  copy of another source, is `409`. An open, an upload or a commit with an id that is open for a copy
+  is `409`: only the copy call commits a copy. `DELETE {repo}/-/transactions/{id}` removes a copy that
+  stopped.
+- A repeated call with the same id completes a copy that stopped. It reads the source again and
+  publishes what the source has then, not what left it since the first call. After the commit it gets
+  the same answer and copies nothing, also when the source has changed or is gone: use a new id for
+  each copy.
+- A write to the source waits until the copy ends, so `release` gets exactly the packages that the
+  source has during the call. The first read of a new index of the source waits too.
+- When the server stopped during a commit of the source, the copy completes that commit and rebuilds
+  the index of the source first.
+- A package that the metadata of the source names, but that is missing or has other bytes, makes the
+  call `409`, for example after a change by hand in the storage. `release` is not changed. The
+  transaction stays open, and a repeated call reads the source again.
+- A source with no packages is `404`, and a source that is the target is `400`. An id that is
+  expired, or that a commit of uploads used, is `410`. A source or a target in `[rpm.proxies]` or
+  `[deb.proxies]` is `409`.
+- The caller needs the right to upload to the target. NORA has no read right for one repo, so each
+  caller that can write can name each source.
+- Retention counts the age of a copied package from the copy. A package that `release` had already
+  keeps its age, and the copy does not change the dates of the source records.
 
 Removal of an empty repo. Retention deletes packages and rebuilds the index, so a repo whose last
 package is gone stays as an empty one. A rule with `remove_empty = true` removes it:
@@ -660,6 +701,7 @@ rules of `[rpm.proxies]` above.
 | Public key (`pubkey.gpg`) | Full | Armored, for the `signed-by` keyring; key auto-generated at first boot |
 | Reconcile (`POST {repo}/-/reindex`) | Full | Heals out-of-band storage changes: drops orphan metadata, adopts added packages (into the flat layout — placement is upload-time intent), rebuilds + re-signs indexes |
 | Package transactions (`{repo}/-/transactions/{id}`) | Full | Hosted repos only: many packages, published together with one index rebuild. A package keeps the `distribution` and `component` of its upload. The rules are those of [RPM](#rpm-yumdnf) |
+| Copy of a repo (`POST {repo}/-/copy`) | Full | Hosted repos only: all packages of another hosted deb repo, copied on the server and published as one transaction. A package keeps its `distribution` and `component`. The rules are those of [RPM](#rpm-yumdnf) |
 | by-hash | Full | A hosted repo says `Acquire-By-Hash: yes` and stores a `by-hash/SHA256/{sha256}` copy of each index file before the `Release` that lists it, so a client that has the `InRelease` from before a publish still gets the files it lists (see below). SHA256 only. Index files are served `Cache-Control: no-cache`. A proxied repo serves the upstream's by-hash files from the store (see below) |
 | Translations / Contents indexes | — | Not generated (proxied repos pass them through) |
 | Upstream proxy | Full | Per-repo pull-through via `[deb.proxies]`; digest quarantine via `[curation.deb]`. A package is never held in memory to read or serve it: a missing one is downloaded whole to a temp file, stored, then streamed from storage with its pin checked, and parallel requests for it share one download. A package above `deb.max_file_size` is 413 and not stored; a package the store refuses to write is served from the downloaded file. If the temp file cannot be created, the package is streamed from the upstream and not stored, and the stream breaks off at `deb.max_file_size`; with digest quarantine on, that request is 500. An upstream `429` for a file NORA holds no copy of is answered `429` with `Retry-After`, and that upstream is not asked again until then; a stale metadata copy is still served. The window is each configured upstream's, so a rate limit on one repo's mirror does not answer for another repo; the circuit breaker stays one for the format. apt (2.6, 2.8) retries the `429` three times, 1, 2 and 4 seconds apart, and fails at once on a `404` (measured through NORA). `deb.upstream_429_retryable = false` (`NORA_DEB_UPSTREAM_429_RETRYABLE`) answers `404`, as 1.4.14 did (#1325) |
