@@ -737,6 +737,9 @@ async fn live_by_hash(
                     .map(|(file, sha256)| by_hash_path(file, sha256)),
             ),
             Err(crate::storage::StorageError::NotFound) => {}
+            Err(crate::storage::StorageError::IntegrityViolation) => {
+                tracing::error!(key = %key, "deb: damaged Release, the rebuild keeps no by-hash copy for it");
+            }
             Err(e) => return Err(format!("read {key}: {e}")),
         }
     }
@@ -4614,6 +4617,7 @@ mod inrelease_proxy_tests {
 #[allow(clippy::unwrap_used)]
 mod by_hash_tests {
     use super::{by_hash_path, listed_files, Sha256Hex};
+    use crate::storage::StorageError;
     use crate::test_helpers::{
         body_bytes, create_test_context, create_test_context_with_config,
         create_test_context_with_storage, mutation_probe, outage_storage, send, send_with_headers,
@@ -4941,6 +4945,39 @@ mod by_hash_tests {
         let committed = send(&ctx.app, Method::POST, &commit, "").await;
 
         assert_eq!(committed.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_publish_replaces_a_release_that_fails_its_hash_check() {
+        for (query, dir) in [FLAT, STABLE] {
+            let ctx = create_test_context();
+
+            publish(&ctx, "a", query).await;
+
+            let paths = ["InRelease", "Release"].map(|release| format!("{dir}{release}"));
+
+            let old = copies_of(&ctx, &paths[0]).await;
+
+            for path in &paths {
+                let key = format!("deb/myrepo/{path}");
+
+                std::fs::write(ctx._tempdir.path().join(&key), b"damaged").unwrap();
+
+                let read = ctx.state.storage.get(&key).await;
+
+                assert!(matches!(read, Err(StorageError::IntegrityViolation)));
+            }
+
+            publish(&ctx, "b", query).await;
+
+            for path in &paths {
+                let release = stored(&ctx, path).await;
+
+                assert_eq!(listed_are_served(&ctx, path, &release).await, [true; 2]);
+            }
+
+            assert!(none_stored(&ctx, &old).await, "{dir}");
+        }
     }
 
     #[tokio::test]

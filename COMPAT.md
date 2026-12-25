@@ -718,7 +718,8 @@ answers as `GET` does; `HEAD` of a listed file answers from the store and fetche
   eviction leaves by-hash files. A rebuild of a hosted repo deletes no by-hash file that a kept
   `InRelease` or the one it replaces names, and deletes each other `by-hash/SHA256/{sha256}` copy.
   When it cannot read the `Release` or `InRelease` that it replaces, it fails with `500` before it
-  writes or deletes an index file.
+  writes or deletes an index file. One whose bytes do not match its stored sha256 names no file: the
+  rebuild replaces it.
 - Hosted repo: a pin holds the `InRelease` and the index files it lists, not the packages. A
   package is the current one: a package deleted or replaced since is `404` or the new bytes.
 - Hosted repo: a state is kept when a client reads its `InRelease` with `GET`. A state that
