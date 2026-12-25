@@ -31,7 +31,7 @@ use crate::{
     backup::{create_backup, restore_backup},
     cache_ttl,
     config::{registry::RepoProxyEntry, Config, RetentionRule, ScopeEnforcement},
-    registry::{deb::Deb, rpm::Rpm},
+    registry::{deb::Deb, pattern_takeover::pattern_takeovers, rpm::Rpm},
     retention::{hosted, run_retention, RetentionResult, SKIPPED_EXAMPLES},
     test_helpers::{
         body_bytes, create_test_context, create_test_context_in_memory,
@@ -625,6 +625,7 @@ on_each_registry! {
     a_bad_id_is_400,
     a_proxied_repository_has_no_transactions,
     the_maintenance_leaves_the_transactions_of_a_proxied_repository,
+    the_start_check_of_a_pattern_counts_published_packages_only,
     the_namespace_scope_refuses_each_write_route,
     a_backup_keeps_an_open_transaction,
     a_copy_publishes_each_package_of_the_source,
@@ -654,6 +655,7 @@ on_each_registry! {
     a_copy_of_an_unknown_or_an_empty_source_is_404_and_makes_no_state,
     a_copy_with_a_bad_source_or_a_bad_id_is_400,
     a_copy_from_or_to_a_proxied_repository_is_409,
+    the_start_check_of_a_pattern_counts_a_finished_copy_only,
     a_copy_with_an_expired_id_is_410,
     a_copy_with_an_id_that_uploads_committed_is_410,
     a_copy_with_the_id_of_a_copy_of_another_source_is_409_and_changes_nothing,
@@ -1321,6 +1323,50 @@ async fn the_maintenance_leaves_the_transactions_of_a_proxied_repository(kind: K
 
         assert_eq!(repo.internal().await, before, "{name}");
     }
+}
+
+async fn the_start_check_of_a_pattern_counts_published_packages_only(kind: Kind) {
+    let repo = Repo::new(kind);
+
+    let proxied = create_test_context_with_config(|config| kind.proxy(config, "my*"));
+
+    let taken = || async {
+        pattern_takeovers(&proxied.state.config, &repo.ctx.state.storage)
+            .await
+            .unwrap()
+            .len()
+    };
+
+    repo.stopped_commit(ID, &["a"]).await;
+
+    let staged = taken().await;
+
+    repo.commit(ID).await;
+
+    assert_eq!((staged, taken().await), (0, 1));
+}
+
+async fn the_start_check_of_a_pattern_counts_a_finished_copy_only(kind: Kind) {
+    let repo = Repo::new(kind);
+
+    let source = repo.source(&["a"]).await;
+
+    let proxied = proxying(kind, "my*");
+
+    let taken = || async {
+        pattern_takeovers(&proxied.ctx.state.config, &repo.ctx.state.storage)
+            .await
+            .unwrap()
+            .len()
+    };
+
+    repo.stopped_copy(&source, "a").await;
+
+    let staged = taken().await;
+
+    repo.copy_from("staging").await;
+
+    assert_eq!((staged, taken().await), (0, 1));
 }
 
 async fn the_namespace_scope_refuses_each_write_route(kind: Kind) {
