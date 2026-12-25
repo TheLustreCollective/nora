@@ -278,6 +278,19 @@ impl Repo {
         .await
     }
 
+    async fn taken_by(&self, names: &[&str]) -> usize {
+        let proxied = create_test_context_with_config(|config| {
+            for name in names {
+                self.kind.proxy(config, name);
+            }
+        });
+
+        pattern_takeovers(&proxied.state.config, &self.ctx.state.storage)
+            .await
+            .unwrap()
+            .len()
+    }
+
     async fn internal(&self) -> Vec<String> {
         self.ctx.state.storage.list_internal(PREFIX).await.unwrap()
     }
@@ -425,7 +438,7 @@ on_each_registry! {
     a_bad_id_is_400,
     a_proxied_repository_has_no_transactions,
     the_maintenance_leaves_the_transactions_of_a_proxied_repository,
-    the_start_check_of_a_pattern_counts_published_packages_only,
+    the_start_check_of_a_pattern_counts_an_unfinished_transaction,
     the_namespace_scope_refuses_each_write_route,
     a_backup_keeps_an_open_transaction,
 }
@@ -1097,25 +1110,40 @@ async fn the_maintenance_leaves_the_transactions_of_a_proxied_repository(kind: K
     }
 }
 
-async fn the_start_check_of_a_pattern_counts_published_packages_only(kind: Kind) {
+async fn the_start_check_of_a_pattern_counts_an_unfinished_transaction(kind: Kind) {
     let repo = Repo::new(kind);
 
-    let proxied = create_test_context_with_config(|config| kind.proxy(config, "my*"));
+    repo.open("expires").await;
 
-    let taken = || async {
-        pattern_takeovers(&proxied.state.config, &repo.ctx.state.storage)
-            .await
-            .unwrap()
-            .len()
-    };
+    assert_eq!(
+        (
+            repo.taken_by(&["my*"]).await,
+            repo.taken_by(&["my*", "myrepo"]).await
+        ),
+        (1, 0)
+    );
+
+    maintain(&repo.ctx.state, now_unix() + OPEN_SECS).await;
+
+    assert_eq!(repo.taken_by(&["my*"]).await, 0);
 
     repo.stopped_commit(ID, &["a"]).await;
 
-    let staged = taken().await;
+    assert_eq!(
+        (
+            repo.taken_by(&["my*"]).await,
+            repo.taken_by(&["my*", "myrepo"]).await
+        ),
+        (1, 0)
+    );
 
     repo.commit(ID).await;
 
-    assert_eq!((staged, taken().await), (0, 1));
+    assert_eq!(repo.taken_by(&["my*"]).await, 1);
+
+    repo.call(Method::DELETE, &kind.path("a")).await;
+
+    assert_eq!(repo.taken_by(&["my*"]).await, 0);
 }
 
 async fn the_namespace_scope_refuses_each_write_route(kind: Kind) {

@@ -3,7 +3,7 @@ use std::fmt;
 
 use crate::config::registry::{has_pattern, match_repo, RepoMatch};
 use crate::config::{Config, RepoProxyEntry};
-use crate::registry::keys_as_read;
+use crate::registry::{keys_as_read, transaction::repos_with_unfinished_transactions};
 use crate::registry_type::RegistryType;
 use crate::storage::{Storage, StorageError};
 
@@ -17,8 +17,9 @@ impl fmt::Display for PatternTakeover {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "[{}.proxies] \"{}\" matches repositories that hold uploaded packages: {}. As proxied \
-             repositories they would refuse every upload. Rename the pattern so that it does not \
+            "[{}.proxies] \"{}\" matches repositories that hold uploaded packages or an \
+             unfinished transaction: {}. As proxied repositories they would refuse every upload \
+             and commit. Rename the pattern so that it does not \
              match them, or add an exact entry for each name that the proxy is to take over",
             self.registry.as_str(),
             self.pattern,
@@ -50,11 +51,13 @@ async fn hosted_repos(
 ) -> Result<BTreeSet<String>, StorageError> {
     let root = format!("{}/", registry.as_str());
     let keys = keys_as_read(storage, &root).await?;
-    Ok(keys
-        .iter()
-        .filter_map(|key| repo_of_package_record(key.strip_prefix(&root)?))
-        .map(str::to_string)
-        .collect())
+    let mut hosted = repos_with_unfinished_transactions(storage, registry).await?;
+    hosted.extend(
+        keys.iter()
+            .filter_map(|key| repo_of_package_record(key.strip_prefix(&root)?))
+            .map(str::to_string),
+    );
+    Ok(hosted)
 }
 
 /// A proxied repo keeps its pinned indexes in the same directory, but never as `.json`.
@@ -169,7 +172,7 @@ mod tests {
             for (format, refusal) in FORMATS.iter().zip(&refused) {
                 let named = format!(
                     "[{format}.proxies] \"build*\" matches repositories that hold uploaded \
-                     packages: build-1, build~2. "
+                     packages or an unfinished transaction: build-1, build~2. "
                 );
                 assert!(refusal.starts_with(&named), "{refusal}");
             }
@@ -212,7 +215,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_store_is_listed_once_for_a_format_with_a_pattern_and_not_asked_without_one() {
+    async fn the_store_is_listed_twice_for_a_format_with_a_pattern_and_not_asked_without_one() {
         let (storage, counts) = op_counting_storage();
         let ctx = create_test_context_with_storage(storage);
         for format in FORMATS {
@@ -229,17 +232,20 @@ mod tests {
         assert_eq!(counts.total(), 0, "{:?}", counts.snapshot());
 
         assert_eq!(refusals(&["build-*"], &ctx).await.len(), 2);
-        let listings = BTreeMap::from([("list_with_meta_as_read", 2)]);
+        let listings = BTreeMap::from([("list_with_meta_as_read", 4)]);
         assert_eq!(counts.snapshot(), listings);
     }
 
     #[tokio::test]
     async fn a_store_that_cannot_be_listed_is_an_error() {
-        for format in FORMATS {
+        for prefix in ["rpm/", "deb/", ".nora-txn/rpm/", ".nora-txn/deb/"] {
             let (storage, outage) = outage_storage();
-            outage.fail_listings_of(&format!("{format}/"));
+            outage.fail_listings_of(prefix);
             let config = proxies(&["build-*"], "https://up.example");
-            assert!(pattern_takeovers(&config, &storage).await.is_err());
+            assert!(
+                pattern_takeovers(&config, &storage).await.is_err(),
+                "{prefix}"
+            );
         }
     }
 }
