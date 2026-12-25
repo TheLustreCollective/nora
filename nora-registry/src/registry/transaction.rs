@@ -234,8 +234,20 @@ struct Transaction<'a> {
     root: String,
 }
 
+fn registry_root(registry: RegistryType) -> String {
+    format!("{PREFIX}{}/", registry.as_str())
+}
+
 fn repo_root<R: HostedRegistry>(repo: &str) -> String {
-    format!("{PREFIX}{}/{repo}/", R::REGISTRY.as_str())
+    format!("{}{repo}/", registry_root(R::REGISTRY))
+}
+
+fn transaction_file<'a>(root: &str, key: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
+    let (repo, rest) = key.strip_prefix(root)?.split_once('/')?;
+
+    let (id, file) = rest.split_once('/')?;
+
+    Some((repo, id, file))
 }
 
 async fn internal_keys(storage: &Storage, prefix: &str) -> Result<Vec<String>, String> {
@@ -1098,6 +1110,35 @@ async fn abort<R: HostedRegistry>(
     Ok(response)
 }
 
+pub(super) async fn repos_with_unfinished_transactions(
+    storage: &Storage,
+    registry: RegistryType,
+) -> Result<BTreeSet<String>, StorageError> {
+    let root = registry_root(registry);
+
+    let keys = storage.list_internal_as_read(&root).await?;
+
+    let mut transactions: BTreeMap<(&str, &str), HashSet<&str>> = BTreeMap::new();
+
+    for (repo, id, file) in keys.iter().filter_map(|key| transaction_file(&root, key)) {
+        transactions.entry((repo, id)).or_default().insert(file);
+    }
+
+    Ok(transactions
+        .into_iter()
+        .filter(|(_, files)| is_unfinished(files))
+        .map(|((repo, _), _)| repo.to_string())
+        .collect())
+}
+
+fn is_unfinished(files: &HashSet<&str>) -> bool {
+    let decisive = TransactionState::DECISIVE_FIRST
+        .into_iter()
+        .find(|state| files.contains(format!("{state}.json").as_str()));
+
+    matches!(decisive, Some("committed" | "open"))
+}
+
 pub(crate) async fn maintain(state: &AppState, now: i64) {
     maintain_registry::<super::rpm::Rpm>(state, now).await;
 
@@ -1107,7 +1148,7 @@ pub(crate) async fn maintain(state: &AppState, now: i64) {
 async fn maintain_registry<R: HostedRegistry>(state: &AppState, now: i64) {
     let registry = R::REGISTRY.as_str();
 
-    let prefix = format!("{PREFIX}{registry}/");
+    let prefix = registry_root(R::REGISTRY);
 
     let keys = match internal_keys(&state.storage, &prefix).await {
         Ok(keys) => keys,
@@ -1120,13 +1161,8 @@ async fn maintain_registry<R: HostedRegistry>(state: &AppState, now: i64) {
 
     let transactions: BTreeSet<(&str, &str)> = keys
         .iter()
-        .filter_map(|key| {
-            let (repo, rest) = key.strip_prefix(&prefix)?.split_once('/')?;
-
-            let (id, _) = rest.split_once('/')?;
-
-            Some((repo, id))
-        })
+        .filter_map(|key| transaction_file(&prefix, key))
+        .map(|(repo, id, _)| (repo, id))
         .filter(|(repo, _)| repo_upstream(R::proxies(&state.config), repo).is_none())
         .collect();
 
