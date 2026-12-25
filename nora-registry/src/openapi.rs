@@ -1151,14 +1151,14 @@ pub async fn rpm_repomd() {}
     tag = "rpm",
     params(
         ("repo" = String, Path, description = "Repository name"),
-        ("digest" = String, Path, description = "sha256 of a repomd.xml NORA served, 64 lowercase hex")
+        ("digest" = String, Path, description = "sha256 of a repomd.xml NORA or its upstream served, 64 lowercase hex")
     ),
     responses(
         (status = 200, description = "The kept repomd.xml, unchanged; every file it names is stored. Cache-Control: max-age=31536000, immutable"),
         (status = 400, description = "Malformed digest"),
-        (status = 404, description = "NORA kept no repomd.xml with this sha256; for a hosted repo also: a file it names is not stored"),
+        (status = 404, description = "NORA kept no repomd.xml with this sha256 and, for a proxied repo, got none from the upstream at the same pinned path; for a hosted repo also: a file it names is not stored"),
         (status = 500, description = "The kept copy does not match its sha256"),
-        (status = 502, description = "Proxied repo: a file the index names could not be fetched or stored; the files stored so far stay, so a retry goes on from there"),
+        (status = 502, description = "Proxied repo: the upstream answered the pinned path with other bytes, or a file the index names could not be fetched or stored; the files stored so far stay, so a retry goes on from there"),
         (status = 503, description = "Proxied repo: upstream circuit breaker open"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
@@ -1398,14 +1398,16 @@ pub async fn deb_dist_release() {}
     tag = "deb",
     params(
         ("repo" = String, Path, description = "Repository name; a hosted repo must be signed"),
-        ("digest" = String, Path, description = "sha256 of an InRelease NORA served at this path, 64 lowercase hex"),
+        ("digest" = String, Path, description = "sha256 of an InRelease NORA or its upstream served at this path, 64 lowercase hex"),
         ("distribution" = String, Path, description = "Distribution (suite) name")
     ),
     responses(
-        (status = 200, description = "The kept InRelease, unchanged; no upstream request. Cache-Control: max-age=31536000, immutable"),
+        (status = 200, description = "The kept InRelease, unchanged; the upstream is asked at the same pinned path only when NORA kept no copy. Cache-Control: max-age=31536000, immutable"),
         (status = 400, description = "Malformed digest"),
-        (status = 404, description = "NORA kept no InRelease with this sha256 at this path"),
+        (status = 404, description = "NORA kept no InRelease with this sha256 at this path and, for a proxied repo, got none from the upstream"),
         (status = 500, description = "The kept copy does not match its sha256"),
+        (status = 502, description = "Proxied repo: the upstream answered the pinned path with other bytes, or the copy could not be stored"),
+        (status = 503, description = "Proxied repo: upstream circuit breaker open"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
 )]

@@ -30,18 +30,21 @@ use crate::{
     auth::NamespaceAuthority,
     backup::{create_backup, restore_backup},
     cache_ttl,
-    config::{registry::RepoProxyEntry, RetentionRule, ScopeEnforcement},
+    config::{registry::RepoProxyEntry, Config, RetentionRule, ScopeEnforcement},
     registry::{deb::Deb, rpm::Rpm},
     retention::{hosted, run_retention, RetentionResult, SKIPPED_EXAMPLES},
     test_helpers::{
         body_bytes, create_test_context, create_test_context_in_memory,
-        create_test_context_with_config, create_test_context_with_storage, mutation_probe,
-        outage_storage, send, send_with_headers, TestContext,
+        create_test_context_with_config, create_test_context_with_storage,
+        create_test_context_with_storage_and_config, mutation_probe, outage_storage, send,
+        send_with_headers, TestContext,
     },
     AppState,
 };
 
 const ID: &str = "build-42";
+
+const PROXIED_NAMES: [&str; 2] = ["myrepo", "my*"];
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -85,6 +88,17 @@ impl Kind {
         let path = self.path(name);
 
         (format!("packages/{path}"), path)
+    }
+
+    fn proxy(self, config: &mut Config, name: &str) {
+        let proxies = match self {
+            Self::Rpm => &mut config.rpm.proxies,
+            Self::Deb => &mut config.deb.proxies,
+        };
+
+        let upstream = "http://upstream.invalid/{repo}".to_string();
+
+        proxies.insert(name.to_string(), RepoProxyEntry::Simple(upstream));
     }
 
     fn sidecar(self, name: &str) -> (String, String) {
@@ -484,17 +498,7 @@ fn copying(source: &str) -> TransactionState {
 }
 
 fn proxying(kind: Kind, name: &str) -> Repo {
-    let ctx = create_test_context_with_config(|config| {
-        let proxies = match kind {
-            Kind::Rpm => &mut config.rpm.proxies,
-            Kind::Deb => &mut config.deb.proxies,
-        };
-
-        proxies.insert(
-            name.to_string(),
-            RepoProxyEntry::Simple("http://upstream.invalid".to_string()),
-        );
-    });
+    let ctx = create_test_context_with_config(|config| kind.proxy(config, name));
 
     Repo::on(kind, ctx)
 }
@@ -620,6 +624,7 @@ on_each_registry! {
     a_package_name_that_an_object_store_encodes_is_committed,
     a_bad_id_is_400,
     a_proxied_repository_has_no_transactions,
+    the_maintenance_leaves_the_transactions_of_a_proxied_repository,
     the_namespace_scope_refuses_each_write_route,
     a_backup_keeps_an_open_transaction,
     a_copy_publishes_each_package_of_the_source,
@@ -1292,9 +1297,30 @@ async fn a_bad_id_is_400(kind: Kind) {
 }
 
 async fn a_proxied_repository_has_no_transactions(kind: Kind) {
-    let repo = proxying(kind, "myrepo");
+    for name in PROXIED_NAMES {
+        let repo = proxying(kind, name);
 
-    assert_eq!(repo.open(ID).await, StatusCode::CONFLICT);
+        assert_eq!(repo.open(ID).await, StatusCode::CONFLICT, "{name}");
+    }
+}
+
+async fn the_maintenance_leaves_the_transactions_of_a_proxied_repository(kind: Kind) {
+    for name in PROXIED_NAMES {
+        let repo = Repo::on(kind, create_test_context_in_memory(|_| {}));
+
+        repo.stopped_commit(ID, &["a"]).await;
+
+        let before = repo.internal().await;
+
+        let storage = repo.ctx.state.storage.clone();
+
+        let proxied =
+            create_test_context_with_storage_and_config(storage, |config| kind.proxy(config, name));
+
+        maintain(&proxied.state, now_unix()).await;
+
+        assert_eq!(repo.internal().await, before, "{name}");
+    }
 }
 
 async fn the_namespace_scope_refuses_each_write_route(kind: Kind) {
@@ -1906,17 +1932,15 @@ async fn a_copy_with_a_bad_source_or_a_bad_id_is_400(kind: Kind) {
 }
 
 async fn a_copy_from_or_to_a_proxied_repository_is_409(kind: Kind) {
-    let to = proxying(kind, "myrepo");
+    for name in ["myrepo", "my*", "staging", "stag*"] {
+        let repo = proxying(kind, name);
 
-    let from = proxying(kind, "staging");
-
-    assert_eq!(
-        [
-            to.copy_from("staging").await.0,
-            from.copy_from("staging").await.0
-        ],
-        [StatusCode::CONFLICT; 2]
-    );
+        assert_eq!(
+            repo.copy_from("staging").await.0,
+            StatusCode::CONFLICT,
+            "{name}"
+        );
+    }
 }
 
 async fn a_copy_with_an_expired_id_is_410(kind: Kind) {
