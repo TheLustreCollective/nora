@@ -17,7 +17,10 @@ use crate::{
     activity_log::{ActionType, ActivityEntry},
     audit::AuditEntry,
     auth::{audit_actor, enforce_namespace_scope, AuthenticatedUser, NamespaceAuthority},
-    config::{registry::RepoProxyEntry, Config},
+    config::{
+        registry::{repo_upstream, RepoProxyEntry},
+        Config,
+    },
     datetime::now_unix,
     registry::{keys_as_read, proxied_repo_conflict, SIDECAR_READ_CONCURRENCY},
     registry_type::RegistryType,
@@ -591,7 +594,7 @@ fn requested<'a, R: HostedRegistry>(
         return Err(Refusal::Disabled);
     }
 
-    if R::proxies(&state.config).contains_key(repo) {
+    if repo_upstream(R::proxies(&state.config), repo).is_some() {
         return Err(Refusal::Proxied);
     }
 
@@ -708,7 +711,7 @@ async fn maintain_registry<R: HostedRegistry>(state: &AppState, now: i64) {
 
             Some((repo, id))
         })
-        .filter(|(repo, _)| !R::proxies(&state.config).contains_key(*repo))
+        .filter(|(repo, _)| repo_upstream(R::proxies(&state.config), repo).is_none())
         .collect();
 
     for (repo, id) in transactions {
