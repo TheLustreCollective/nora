@@ -654,7 +654,7 @@ pub(crate) async fn regenerate_indexes(
         .map_err(|e| format!("list dists: {}", e.operator_detail()))?;
     existing.extend(root_by_hash(storage, &repo_prefix).await?);
     let mut kept = kept_by_hash(storage, repo).await?;
-    kept.extend(live_by_hash(storage, &repo_prefix, &existing).await);
+    kept.extend(live_by_hash(storage, &repo_prefix, &existing).await?);
 
     let desired: BTreeSet<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
     for (name, data) in &files {
@@ -718,7 +718,7 @@ async fn live_by_hash(
     storage: &crate::Storage,
     repo_prefix: &str,
     keys: &[String],
-) -> BTreeSet<String> {
+) -> Result<BTreeSet<String>, String> {
     let mut named = BTreeSet::new();
 
     let releases = keys
@@ -728,16 +728,20 @@ async fn live_by_hash(
         .chain([INRELEASE, "Release"]);
 
     for path in releases {
-        if let Ok(body) = storage.get(&format!("{repo_prefix}{path}")).await {
-            named.extend(
+        let key = format!("{repo_prefix}{path}");
+
+        match storage.get(&key).await {
+            Ok(body) => named.extend(
                 listed_files(path, &body)
                     .iter()
                     .map(|(file, sha256)| by_hash_path(file, sha256)),
-            );
+            ),
+            Err(crate::storage::StorageError::NotFound) => {}
+            Err(e) => return Err(format!("read {key}: {e}")),
         }
     }
 
-    named
+    Ok(named)
 }
 
 async fn kept_by_hash(storage: &crate::Storage, repo: &str) -> Result<BTreeSet<String>, String> {
@@ -4446,7 +4450,8 @@ mod by_hash_tests {
     use super::{by_hash_path, listed_files, Sha256Hex};
     use crate::test_helpers::{
         body_bytes, create_test_context, create_test_context_with_config,
-        create_test_context_with_storage, mutation_probe, send, TestContext,
+        create_test_context_with_storage, mutation_probe, outage_storage, send, send_with_headers,
+        TestContext,
     };
     use axum::{
         body::Bytes,
@@ -4671,6 +4676,126 @@ mod by_hash_tests {
         assert_eq!((old.len(), live.len()), (4, 4));
         assert!(none_stored(&ctx, &old).await);
         assert!(all_stored(&ctx, &live).await);
+    }
+
+    async fn published_files(ctx: &TestContext) -> Vec<(String, Bytes)> {
+        let mut files = Vec::new();
+
+        for key in ctx.state.storage.list("deb/myrepo/").await.unwrap() {
+            if key.contains("Release") || key.contains("Packages") || key.contains("/by-hash/") {
+                files.push((key.clone(), ctx.state.storage.get(&key).await.unwrap()));
+            }
+        }
+
+        files.sort();
+
+        files
+    }
+
+    #[tokio::test]
+    async fn a_publish_that_cannot_read_the_replaced_release_fails_and_changes_no_index_file() {
+        for (query, dir) in [FLAT, STABLE] {
+            for release in ["InRelease", "Release"] {
+                let (storage, outage) = outage_storage();
+
+                let ctx = create_test_context_with_storage(storage);
+
+                for name in ["a", "b"] {
+                    publish(&ctx, name, query).await;
+                }
+
+                let before = published_files(&ctx).await;
+
+                outage.fail_reads_of(&format!("myrepo/{dir}{release}"));
+
+                let uri = format!("/deb/myrepo/pool/c.deb{query}");
+
+                let package = super::test_fixtures::build_deb("c", "1.0");
+
+                let response = send(&ctx.app, Method::PUT, &uri, package).await;
+
+                outage.end();
+
+                assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(published_files(&ctx).await, before, "{dir}{release}");
+
+                publish(&ctx, "c", query).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn each_write_that_cannot_read_the_replaced_release_answers_500() {
+        let (storage, outage) = outage_storage();
+
+        let ctx = create_test_context_with_storage(storage);
+
+        for name in ["a", "b"] {
+            publish(&ctx, name, "").await;
+        }
+
+        let transaction = "/deb/myrepo/-/transactions/t1";
+
+        send(&ctx.app, Method::POST, transaction, "").await;
+
+        let staged = send_with_headers(
+            &ctx.app,
+            Method::PUT,
+            "/deb/myrepo/pool/c.deb",
+            vec![("x-nora-transaction", "t1")],
+            super::test_fixtures::build_deb("c", "1.0"),
+        )
+        .await;
+
+        assert_eq!(staged.status(), StatusCode::CREATED);
+
+        let before = published_files(&ctx).await;
+
+        let commit = format!("{transaction}/commit");
+
+        let writes = [
+            (Method::POST, commit.as_str()),
+            (Method::POST, "/deb/myrepo/-/reindex"),
+            (Method::DELETE, "/deb/myrepo/pool/a.deb"),
+        ];
+
+        outage.fail_reads_of("/InRelease");
+
+        let mut answers = Vec::new();
+
+        for (method, uri) in writes {
+            answers.push(send(&ctx.app, method, uri, "").await.status());
+        }
+
+        outage.end();
+
+        assert_eq!(answers, [StatusCode::INTERNAL_SERVER_ERROR; 3]);
+        assert_eq!(published_files(&ctx).await, before);
+
+        let committed = send(&ctx.app, Method::POST, &commit, "").await;
+
+        assert_eq!(committed.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_publish_with_no_release_to_replace_deletes_the_old_copies() {
+        for (query, dir) in [FLAT, STABLE] {
+            let ctx = create_test_context();
+
+            publish(&ctx, "a", query).await;
+
+            let old = copies_of(&ctx, &format!("{dir}InRelease")).await;
+
+            for release in ["InRelease", "Release"] {
+                let key = format!("deb/myrepo/{dir}{release}");
+
+                ctx.state.storage.delete(&key).await.unwrap();
+            }
+
+            publish(&ctx, "b", query).await;
+
+            assert!(none_stored(&ctx, &old).await, "{dir}");
+        }
     }
 
     #[tokio::test]
