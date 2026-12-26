@@ -163,6 +163,27 @@ pub(crate) async fn read_kept_or_upstream(
     file.store_index(digest).await
 }
 
+pub(crate) async fn listed_copy(storage: &Storage, key: &str, sha256: &Sha256Hex) -> Option<Bytes> {
+    storage
+        .get(key)
+        .await
+        .ok()
+        .filter(|body| Sha256Hex::of(body) == *sha256)
+}
+
+pub(crate) async fn store_listed(
+    mut file: RepoProxyFile<'_>,
+    [first, second]: [String; 2],
+    sha256: &Sha256Hex,
+) -> Result<Bytes, Response> {
+    file.url = first;
+    if let Ok(body) = file.store(Some(sha256)).await {
+        return Ok(body);
+    }
+    file.url = second;
+    file.store(Some(sha256)).await
+}
+
 pub(crate) fn head_index(index: Result<Bytes, Response>, content_type: &'static str) -> Response {
     match index {
         Ok(body) => head_response(Some(body.len() as u64), content_type),

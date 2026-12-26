@@ -29,7 +29,7 @@ use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::config::registry::{repo_upstream, RepoProxyEntry, RepoUpstream};
 use crate::config::{Config, UpstreamAuth};
-use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
+use crate::registry::repo_pin::{self, listed_copy, KeptIndex, RepoPath, Sha256Hex};
 use crate::registry::transaction::{
     self, HostedRegistry, PackageRecord, StagedPackage, TransactionId,
 };
@@ -829,14 +829,6 @@ async fn copy_by_hash(
     Ok(())
 }
 
-async fn listed_copy(storage: &crate::Storage, key: &str, sha256: &Sha256Hex) -> Option<Bytes> {
-    storage
-        .get(key)
-        .await
-        .ok()
-        .filter(|body| Sha256Hex::of(body) == *sha256)
-}
-
 // ============================================================================
 // Handlers
 // ============================================================================
@@ -1219,7 +1211,7 @@ async fn listed_get(
     path: &str,
     listed: Listed,
 ) -> Response {
-    let Some(mut file) = proxy_file(state, repo, entry, &listed.by_hash) else {
+    let Some(file) = proxy_file(state, repo, entry, &listed.by_hash) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     if let Some(body) = listed_copy(&state.storage, &file.key, &listed.sha256).await {
@@ -1236,13 +1228,8 @@ async fn listed_get(
     } else {
         [pinned.as_str(), path]
     };
-    file.url = upstream_url(entry, first);
-    let mut fetched = file.store(Some(&listed.sha256)).await;
-    if fetched.is_err() {
-        file.url = upstream_url(entry, second);
-        fetched = file.store(Some(&listed.sha256)).await;
-    }
-    match fetched {
+    let urls = [first, second].map(|path| upstream_url(entry, path));
+    match repo_pin::store_listed(file, urls, &listed.sha256).await {
         Ok(body) => repo_pin::immutable_response(content_type(path), body),
         Err(response) => response,
     }
