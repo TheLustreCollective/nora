@@ -7,7 +7,9 @@ use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::circuit_breaker::BreakerScope;
 use crate::config::{RepoProxyEntry, UpstreamAuth};
 use crate::proxy_coalesce::{Flight, Lease};
-use crate::registry::spool::{self, spool_follower, SpoolFailure, SpoolFile, SpoolStatus};
+use crate::registry::spool::{
+    self, spool_follower, SpoolFailure, SpoolFile, SpoolStatus, SpoolWriter,
+};
 use crate::registry::{
     content_length, method_not_allowed, proxied_repo_conflict, proxy_fetch_response,
     read_validators, sha256_of_file, stream_body_to_file, stream_temp_dir, validators_key,
@@ -27,8 +29,10 @@ use axum::{
 };
 use nora_registry::annotations::Annotations;
 use nora_registry::verified::verify_while_streaming;
+use std::time::Duration;
 use tokio::io::AsyncSeekExt;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 const COPY_SOURCE: &str = "x-nora-copy-source";
 
@@ -348,6 +352,19 @@ struct Rest {
     length: u64,
 }
 
+impl Rest {
+    fn is_named_by(&self, content_range: &HeaderValue) -> bool {
+        content_range
+            .to_str()
+            .ok()
+            .and_then(|value| value.strip_prefix("bytes ")?.split_once('/'))
+            .and_then(|(part, total)| Some((part.split_once('-')?.0, total)))
+            .is_some_and(|(start, total)| {
+                start.parse() == Ok(self.start) && total.parse() == Ok(self.length)
+            })
+    }
+}
+
 enum Cut {
     Whole,
     Rest(Rest),
@@ -393,7 +410,10 @@ enum Held {
 /// what the stored file is held to, the spool it goes into, the fill's progress, and the read
 /// handle of its own response.
 struct OwnFill {
+    entry: RepoProxyEntry,
+    url: reqwest::Url,
     response: reqwest::Response,
+    exact: Option<ExactFile>,
     held: Held,
     spool: SpoolFile,
     progress: watch::Sender<SpoolStatus>,
@@ -622,7 +642,7 @@ async fn whole_fill(
         mut guard,
     } = spool_for(state, &url, &response).await?;
     let limit = state.config.raw.max_file_size;
-    let sha256 = spool::write_spool(response, file, |_| {}, limit)
+    let sha256 = spool::write_spool(response, file, limit)
         .await
         .map_err(|e| unspooled(key, limit, e))?;
     store(
@@ -694,6 +714,7 @@ fn condition(validators: Option<&Validators>) -> Option<(&'static str, &str)> {
 enum Question<'a> {
     First,
     Check(Option<(&'static str, &'a str)>),
+    Rest { range: &'a str, within: Duration },
 }
 
 async fn fetch(
@@ -714,6 +735,14 @@ async fn fetch(
                 ..whole
             };
             (timeouts, Retry::Never, condition)
+        }
+        Question::Rest { range, within } => {
+            let timeouts = Timeouts {
+                headers: Some(within),
+                ..whole
+            };
+            let range = (header::RANGE.as_str(), range);
+            (timeouts, Retry::Never, Some(range))
         }
     };
     proxy_fetch_response(
@@ -801,6 +830,7 @@ async fn start_fill(
         true => Held::Validated(validators.clone()),
         false => Held::Recorded,
     };
+    let exact = ExactFile::of(&validators, response.content_length());
     let share = RawSpool {
         path: spool.path.clone(),
         status,
@@ -811,7 +841,10 @@ async fn start_fill(
     Ok((
         share,
         OwnFill {
+            entry: entry.clone(),
+            url: url.clone(),
             response,
+            exact,
             held,
             spool,
             progress,
@@ -841,7 +874,10 @@ fn spawn_fill(
     lease: Option<Lease<RawAnswer>>,
 ) -> tokio::fs::File {
     let OwnFill {
+        entry,
+        url,
         response,
+        exact,
         held,
         spool,
         progress,
@@ -858,9 +894,20 @@ fn spawn_fill(
         } = spool;
         let limit = state.config.raw.max_file_size;
         let on_written = |written| progress.send_modify(|s| s.written = written);
-        match spool::write_spool(response, file, on_written, limit)
-            .await
-            .map_err(|e| unspooled(&key, limit, e))
+        let upstream = RawUpstream {
+            state: &state,
+            path: &path,
+            entry: &entry,
+            url: &url,
+        };
+        let spool = SpoolWriter::new(file);
+        match spool_body(
+            (&key, limit),
+            (response, spool),
+            (exact, &upstream),
+            on_written,
+        )
+        .await
         {
             Ok(sha256) => {
                 progress.send_modify(|s| s.done = Some(Ok(())));
@@ -889,16 +936,169 @@ fn spawn_fill(
     follower
 }
 
+struct ExactFile {
+    etag: String,
+    length: u64,
+}
+
+impl ExactFile {
+    fn of(validators: &Validators, length: Option<u64>) -> Option<Self> {
+        Some(Self {
+            etag: validators.strong_etag()?.to_owned(),
+            length: length?,
+        })
+    }
+
+    fn is_continued_by(&self, response: &reqwest::Response, rest: &Rest) -> bool {
+        let headers = response.headers();
+        response.status() == StatusCode::PARTIAL_CONTENT
+            && validators_of(headers).strong_etag() == Some(self.etag.as_str())
+            && headers
+                .get(header::CONTENT_RANGE)
+                .is_some_and(|value| rest.is_named_by(value))
+    }
+}
+
+trait AskRest {
+    fn ask_rest(
+        &self,
+        range: &str,
+        within: Duration,
+    ) -> impl std::future::Future<Output = Result<reqwest::Response, ProxyError>> + Send;
+}
+
+struct RawUpstream<'a> {
+    state: &'a AppState,
+    path: &'a str,
+    entry: &'a RepoProxyEntry,
+    url: &'a reqwest::Url,
+}
+
+impl AskRest for RawUpstream<'_> {
+    async fn ask_rest(
+        &self,
+        range: &str,
+        within: Duration,
+    ) -> Result<reqwest::Response, ProxyError> {
+        fetch(
+            self.state,
+            (self.path, self.entry),
+            (&reqwest::Method::GET, self.url),
+            Question::Rest { range, within },
+        )
+        .await
+    }
+}
+
+const LONGEST_SILENCE: Duration = Duration::from_secs(120);
+const LONGEST_PAUSE: Duration = Duration::from_secs(30);
+
+struct Silence {
+    since: Instant,
+    pause: Duration,
+}
+
+impl Silence {
+    fn begin() -> Self {
+        Self {
+            since: Instant::now(),
+            pause: Duration::from_secs(1),
+        }
+    }
+
+    async fn time_left_after_pause(&mut self) -> Option<Duration> {
+        let end = self.since + LONGEST_SILENCE;
+        tokio::time::sleep_until(end.min(Instant::now() + self.pause)).await;
+        self.pause = LONGEST_PAUSE.min(self.pause * 2);
+        end.checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+    }
+}
+
+async fn spool_body(
+    (key, limit): (&str, u64),
+    (mut response, mut spool): (reqwest::Response, SpoolWriter),
+    (exact, upstream): (Option<ExactFile>, &impl AskRest),
+    on_written: impl Fn(u64),
+) -> Result<String, Refusal> {
+    let mut silence = Silence::begin();
+    loop {
+        let ended = spool
+            .write(response, limit, |written| {
+                silence = Silence::begin();
+                on_written(written);
+            })
+            .await;
+        let start = spool.written();
+        response = match (&exact, ended) {
+            (Some(exact), Ok(()) | Err(spool::Unspooled::Upstream(_))) if start < exact.length => {
+                let rest = Rest {
+                    start,
+                    length: exact.length,
+                };
+                let continued = rest_of(exact, &rest, upstream, &mut silence)
+                    .await
+                    .map_err(|e| body_failed(key, &e))?;
+                tracing::warn!(key = %key, offset = start, "Raw upstream body broke off, the fill continues");
+                continued
+            }
+            (Some(exact), Ok(())) if start > exact.length => {
+                let e = ProxyError::Network(format!("{start} bytes of {}", exact.length));
+                return Err(body_failed(key, &e));
+            }
+            (_, Ok(())) => return spool.finish().await.map_err(|e| unspooled(key, limit, e)),
+            (_, Err(e)) => return Err(unspooled(key, limit, e)),
+        };
+    }
+}
+
+async fn rest_of(
+    exact: &ExactFile,
+    rest: &Rest,
+    upstream: &impl AskRest,
+    silence: &mut Silence,
+) -> Result<reqwest::Response, ProxyError> {
+    let range = format!("bytes={}-", rest.start);
+    while let Some(left) = silence.time_left_after_pause().await {
+        match upstream.ask_rest(&range, left).await {
+            Ok(response) if exact.is_continued_by(&response, rest) => return Ok(response),
+            Ok(response) => {
+                return Err(ProxyError::Network(format!(
+                    "HTTP {} is not the rest of the same file",
+                    response.status()
+                )))
+            }
+            Err(e) if is_final(&e) => return Err(e),
+            Err(e) => tracing::debug!(range, error = ?e, "raw upstream gave no rest, asked again"),
+        }
+    }
+    Err(ProxyError::Network(format!(
+        "no new byte for {LONGEST_SILENCE:?}"
+    )))
+}
+
+fn is_final(e: &ProxyError) -> bool {
+    match e {
+        ProxyError::Upstream(status) => *status < 500,
+        ProxyError::Network(_) | ProxyError::CircuitOpen(_) | ProxyError::RateLimited { .. } => {
+            false
+        }
+        ProxyError::NotFound | ProxyError::CredentialsRefused | ProxyError::Refused => true,
+    }
+}
+
+fn body_failed(key: &str, e: &ProxyError) -> Refusal {
+    tracing::warn!(key = %key, error = ?e, "Raw upstream body failed, not stored");
+    Refusal::Upstream(UpstreamMiss::of(e))
+}
+
 fn unspooled(key: &str, limit: u64, e: spool::Unspooled) -> Refusal {
     match e {
         spool::Unspooled::TooLarge => {
             tracing::warn!(key = %key, limit, "upstream file exceeds raw.max_file_size, not stored");
             Refusal::TooLarge { limit }
         }
-        spool::Unspooled::Upstream(e) => {
-            tracing::warn!(key = %key, error = %e, "Raw upstream body failed, not stored");
-            Refusal::Upstream(UpstreamMiss::of(&ProxyError::Network(e.to_string())))
-        }
+        spool::Unspooled::Upstream(e) => body_failed(key, &ProxyError::Network(e.to_string())),
         spool::Unspooled::Disk(e) => {
             tracing::error!(key = %key, error = %e, "Failed to write raw upstream spool file");
             Refusal::TempFile
@@ -1006,7 +1206,7 @@ async fn spool_response(
     share: RawSpool,
     rest: Option<Rest>,
 ) -> Response {
-    let stall = std::time::Duration::from_secs(state.config.raw.proxy_timeout + 30);
+    let stall = Duration::from_secs(state.config.raw.proxy_timeout + 30) + LONGEST_SILENCE;
     let mut builder = axum::http::Response::builder()
         .header(header::CONTENT_TYPE, guess_content_type(key))
         .header(header::ACCEPT_RANGES, "bytes")
@@ -4077,6 +4277,195 @@ mod ranged_read_checks_pin_tests {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
+mod continued_fill_tests {
+    use super::{spool_body, AskRest, ExactFile, ProxyError, Refusal, SpoolWriter};
+    use axum::http::{header, Response, StatusCode};
+    use futures::StreamExt;
+    use parking_lot::Mutex;
+    use sha2::Digest;
+    use std::collections::VecDeque;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    const FILE: &[u8] = b"0123456789";
+    const TAG: &str = "\"v1\"";
+
+    struct Scripted {
+        started: Instant,
+        answers: Mutex<VecDeque<Result<reqwest::Response, ProxyError>>>,
+        asked: Mutex<Vec<(String, u64)>>,
+    }
+
+    impl Scripted {
+        fn new(answers: impl IntoIterator<Item = Result<reqwest::Response, ProxyError>>) -> Self {
+            Self {
+                started: Instant::now(),
+                answers: Mutex::new(answers.into_iter().collect()),
+                asked: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn asked(&self) -> Vec<(String, u64)> {
+            self.asked.lock().clone()
+        }
+    }
+
+    impl AskRest for Scripted {
+        async fn ask_rest(
+            &self,
+            range: &str,
+            _within: Duration,
+        ) -> Result<reqwest::Response, ProxyError> {
+            let at = self.started.elapsed().as_secs();
+            self.asked.lock().push((range.to_string(), at));
+            self.answers.lock().pop_front().unwrap_or_else(away)
+        }
+    }
+
+    fn away() -> Result<reqwest::Response, ProxyError> {
+        Err(ProxyError::Network("away".into()))
+    }
+
+    fn breaking(sent: &'static [u8]) -> reqwest::Body {
+        let sent = futures::stream::once(async move { Ok(sent) });
+        let broken = futures::stream::once(async { Err(std::io::Error::other("broke off")) });
+        reqwest::Body::wrap_stream(sent.chain(broken))
+    }
+
+    fn part(
+        status: StatusCode,
+        (etag, content_range): (&str, &str),
+        body: impl Into<reqwest::Body>,
+    ) -> reqwest::Response {
+        Response::builder()
+            .status(status)
+            .header(header::ETAG, etag)
+            .header(header::CONTENT_RANGE, content_range)
+            .body(body.into())
+            .unwrap()
+            .into()
+    }
+
+    fn rest(content_range: &str, body: impl Into<reqwest::Body>) -> reqwest::Response {
+        part(StatusCode::PARTIAL_CONTENT, (TAG, content_range), body)
+    }
+
+    async fn filled(exact: bool, upstream: &Scripted) -> (Result<String, Refusal>, Vec<u8>) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("spool");
+        let spool = SpoolWriter::new(tokio::fs::File::create(&path).await.unwrap());
+        let first = Response::new(breaking(&FILE[..4])).into();
+        let exact = exact.then(|| ExactFile {
+            etag: TAG.into(),
+            length: FILE.len() as u64,
+        });
+        let sha256 = spool_body(
+            ("raw/up/f", 1024),
+            (first, spool),
+            (exact, upstream),
+            |_| {},
+        )
+        .await;
+        (sha256, std::fs::read(&path).unwrap())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_broken_body_is_continued_from_its_last_byte_once_the_upstream_is_back() {
+        let limited = ProxyError::RateLimited {
+            key: "raw:up".into(),
+            retry_after: 1,
+            until: Instant::now(),
+        };
+        let upstream = Scripted::new([
+            away(),
+            Err(ProxyError::Upstream(503)),
+            Err(limited),
+            Err(ProxyError::CircuitOpen("raw:up".into())),
+            Ok(rest("bytes 4-9/10", breaking(b"45"))),
+            Ok(rest("bytes 6-7/10", &b"67"[..])),
+            Ok(rest("bytes 8-9/10", &b"89"[..])),
+        ]);
+
+        let (sha256, bytes) = filled(true, &upstream).await;
+
+        assert_eq!(sha256.unwrap(), hex::encode(sha2::Sha256::digest(FILE)));
+        assert_eq!(bytes, FILE);
+        let asked = [
+            ("bytes=4-", 1),
+            ("bytes=4-", 3),
+            ("bytes=4-", 7),
+            ("bytes=4-", 15),
+            ("bytes=4-", 31),
+            ("bytes=6-", 32),
+            ("bytes=8-", 33),
+        ];
+        assert_eq!(
+            upstream.asked(),
+            asked.map(|(range, at)| (range.to_string(), at))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upstream_away_for_two_minutes_fails_the_fill_and_a_new_byte_starts_them_again() {
+        let gone = Scripted::new([]);
+        assert!(filled(true, &gone).await.0.is_err());
+        assert_eq!(gone.started.elapsed(), Duration::from_secs(120));
+        assert_eq!(gone.asked().len(), 7);
+
+        let mut answers: Vec<_> = (0..6).map(|_| away()).collect();
+        answers.push(Ok(rest("bytes 4-9/10", breaking(b"4"))));
+        let one_byte = Scripted::new(answers);
+        assert!(filled(true, &one_byte).await.0.is_err());
+        assert_eq!(one_byte.started.elapsed(), Duration::from_secs(91 + 120));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_is_not_the_rest_of_the_same_file_fails_the_fill_at_once() {
+        let refused = [
+            Ok(part(StatusCode::OK, (TAG, "bytes 4-9/10"), FILE)),
+            Ok(part(
+                StatusCode::PARTIAL_CONTENT,
+                ("\"v2\"", "bytes 4-9/10"),
+                &FILE[4..],
+            )),
+            Ok(rest("bytes 0-9/10", FILE)),
+            Ok(rest("bytes 4-9/11", &FILE[4..])),
+            Ok(rest("bytes 4-9/10", &b"4567890"[..])),
+            Err(ProxyError::Upstream(404)),
+            Err(ProxyError::Upstream(410)),
+            Err(ProxyError::Upstream(412)),
+            Err(ProxyError::Upstream(416)),
+        ];
+        for answer in refused {
+            let what = format!("{answer:?}");
+            let upstream = Scripted::new([answer]);
+            assert!(filled(true, &upstream).await.0.is_err(), "{what}");
+            assert_eq!(upstream.asked().len(), 1, "{what}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_broken_body_with_no_strong_etag_or_length_is_not_continued() {
+        let upstream = Scripted::new([Ok(rest("bytes 4-9/10", &FILE[4..]))]);
+        assert!(filled(false, &upstream).await.0.is_err());
+        assert_eq!(upstream.asked(), []);
+
+        for (etag, length) in [
+            (Some("W/\"v1\""), Some(10)),
+            (None, Some(10)),
+            (Some(TAG), None),
+        ] {
+            let validators = super::Validators {
+                etag: etag.map(str::to_owned),
+                ..Default::default()
+            };
+            assert!(ExactFile::of(&validators, length).is_none(), "{etag:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod proxy_tests {
     use crate::test_helpers::{body_bytes, send, send_with_headers, TestContext};
     use axum::body::Body;
@@ -4085,6 +4474,7 @@ mod proxy_tests {
     use axum::Router;
     use futures::StreamExt;
     use http_body_util::BodyExt;
+    use parking_lot::Mutex;
     use sha2::Digest;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -4280,6 +4670,78 @@ mod proxy_tests {
         assert_eq!(&body_bytes(changed).await[..], b"0123456789abcdefghij");
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         assert_eq!(temp_files_after_fills(&ctx).await, 0);
+    }
+
+    async fn scripted_upstream(answers: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let kept = requests.clone();
+        tokio::spawn(async move {
+            for answer in answers {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                let n = socket.read(&mut request).await.unwrap();
+                kept.lock()
+                    .push(String::from_utf8_lossy(&request[..n]).to_lowercase());
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        (format!("http://{addr}"), requests)
+    }
+
+    fn cut_answer(validator: &str) -> String {
+        format!("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n{validator}Connection: close\r\n\r\n0123")
+    }
+
+    #[tokio::test]
+    async fn a_fill_whose_upstream_body_breaks_is_continued_and_the_clients_get_the_whole_file() {
+        let (upstream, requests) = scripted_upstream(vec![
+            cut_answer("ETag: \"v1\"\r\n"),
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nETag: \"v1\"\r\n\
+             Content-Range: bytes 4-9/10\r\nConnection: close\r\n\r\n456789"
+                .into(),
+        ])
+        .await;
+        let ctx = proxied(&upstream, |cfg| cfg.server.proxy_coalesce = true);
+
+        let first = send(&ctx.app, Method::GET, "/raw/up/cold.bin", "").await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let back = ranged(&ctx, vec![("range", "bytes=4-"), ("if-range", "\"v1\"")]).await;
+        assert_eq!(back.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&body_bytes(first).await[..], b"0123456789");
+        assert_eq!(&body_bytes(back).await[..], b"456789");
+
+        let sha256 = hex::encode(sha2::Sha256::digest(b"0123456789"));
+        assert_eq!(stored_pin(&ctx, "raw/up/cold.bin").await, Some(sha256));
+        let stored = ctx.state.storage.get("raw/up/cold.bin").await.unwrap();
+        assert_eq!(&stored[..], b"0123456789");
+        let requests = requests.lock().clone();
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].contains("range:"), "{}", requests[0]);
+        assert!(
+            requests[1].contains("\r\nrange: bytes=4-\r\n"),
+            "{}",
+            requests[1]
+        );
+        assert_eq!(temp_files_after_fills(&ctx).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_fill_that_cannot_be_continued_fails_its_body_and_stores_nothing() {
+        for (validator, asked) in [("ETag: \"v1\"\r\n", 2), ("ETag: W/\"v1\"\r\n", 1), ("", 1)] {
+            let (upstream, requests) =
+                scripted_upstream(vec![cut_answer(validator), cut_answer(validator)]).await;
+            let ctx = proxied(&upstream, |_| {});
+
+            let resp = send(&ctx.app, Method::GET, "/raw/up/cold.bin", "").await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(resp.into_body().collect().await.is_err(), "{validator}");
+            assert_eq!(temp_files_after_fills(&ctx).await, 0);
+            assert!(ctx.state.storage.stat("raw/up/cold.bin").await.is_none());
+            assert_eq!(requests.lock().len(), asked, "{validator}");
+        }
     }
 
     #[tokio::test]

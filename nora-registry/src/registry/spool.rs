@@ -6,7 +6,9 @@
 
 use crate::registry::{ProxyError, TempFileGuard};
 use axum::body::Bytes;
+use sha2::Digest;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
 /// Progress of an in-flight spool, published to the response followers reading it.
 #[derive(Clone, Debug, Default)]
@@ -68,29 +70,60 @@ pub(crate) enum Unspooled {
     Disk(std::io::Error),
 }
 
+pub(crate) struct SpoolWriter {
+    file: tokio::fs::File,
+    hasher: sha2::Sha256,
+    written: u64,
+}
+
+impl SpoolWriter {
+    pub(crate) fn new(file: tokio::fs::File) -> Self {
+        Self {
+            file,
+            hasher: sha2::Sha256::new(),
+            written: 0,
+        }
+    }
+
+    pub(crate) fn written(&self) -> u64 {
+        self.written
+    }
+
+    pub(crate) async fn write(
+        &mut self,
+        mut response: reqwest::Response,
+        limit: u64,
+        mut on_written: impl FnMut(u64),
+    ) -> Result<(), Unspooled> {
+        while let Some(chunk) = response.chunk().await.map_err(Unspooled::Upstream)? {
+            let written = self.written.saturating_add(chunk.len() as u64);
+            if written > limit {
+                return Err(Unspooled::TooLarge);
+            }
+            self.hasher.update(&chunk);
+            self.file.write_all(&chunk).await.map_err(Unspooled::Disk)?;
+            self.file.flush().await.map_err(Unspooled::Disk)?;
+            self.written = written;
+            on_written(written);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn finish(self) -> Result<String, Unspooled> {
+        // put_from_path commits by rename on the local backend: the bytes reach the disk first.
+        self.file.sync_all().await.map_err(Unspooled::Disk)?;
+        Ok(hex::encode(self.hasher.finalize()))
+    }
+}
+
 pub(crate) async fn write_spool(
-    mut response: reqwest::Response,
-    mut file: tokio::fs::File,
-    mut on_written: impl FnMut(u64),
+    response: reqwest::Response,
+    file: tokio::fs::File,
     limit: u64,
 ) -> Result<String, Unspooled> {
-    use sha2::Digest;
-    use tokio::io::AsyncWriteExt;
-    let mut hasher = sha2::Sha256::new();
-    let mut written: u64 = 0;
-    while let Some(chunk) = response.chunk().await.map_err(Unspooled::Upstream)? {
-        written = written.saturating_add(chunk.len() as u64);
-        if written > limit {
-            return Err(Unspooled::TooLarge);
-        }
-        hasher.update(&chunk);
-        file.write_all(&chunk).await.map_err(Unspooled::Disk)?;
-        file.flush().await.map_err(Unspooled::Disk)?;
-        on_written(written);
-    }
-    // put_from_path commits by rename on the local backend: the bytes reach the disk first.
-    file.sync_all().await.map_err(Unspooled::Disk)?;
-    Ok(hex::encode(hasher.finalize()))
+    let mut spool = SpoolWriter::new(file);
+    spool.write(response, limit, |_| {}).await?;
+    spool.finish().await
 }
 
 /// Read a spool file as it is being written, ending when the spool reports completion.
