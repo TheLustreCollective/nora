@@ -1198,7 +1198,7 @@ pub async fn rpm_pinned_download() {}
         (status = 201, description = "Package stored and repodata regenerated, or stored in the transaction"),
         (status = 400, description = "Invalid path (a first segment of @sha256: or - too) or not a valid RPM", body = ErrorResponse),
         (status = 404, description = "With X-Nora-Transaction: JSON body with `error` and `message`. `not_open`: the transaction is not open"),
-        (status = 409, description = "The repository is proxied; plain text. With X-Nora-Transaction, for a hosted repository: JSON body with `error` and `message`. `package_published`: the path is already published; `open_for_copy`: the transaction is open for a copy"),
+        (status = 409, description = "With no X-Nora-Transaction: the repository is proxied; plain text. With X-Nora-Transaction: JSON body with `error` and `message`. `proxied`: the repository is proxied; `package_published`: the path is already published; `open_for_copy`: the transaction is open for a copy"),
         (status = 410, description = "With X-Nora-Transaction: JSON body with `error` and `message`. `committed`: the transaction is committed; `expired`: it is expired"),
         (status = 413, description = "File exceeds rpm.max_file_size"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
@@ -1451,7 +1451,7 @@ pub async fn deb_pinned_download() {}
         (status = 201, description = "Package stored and indexes regenerated, or stored in the transaction"),
         (status = 400, description = "Invalid path (a first segment of @sha256: or - too), placement, or not a valid deb", body = ErrorResponse),
         (status = 404, description = "With X-Nora-Transaction: JSON body with `error` and `message`. `not_open`: the transaction is not open"),
-        (status = 409, description = "The repository is proxied; plain text. With X-Nora-Transaction, for a hosted repository: JSON body with `error` and `message`. `package_published`: the path is already published; `open_for_copy`: the transaction is open for a copy"),
+        (status = 409, description = "With no X-Nora-Transaction: the repository is proxied; plain text. With X-Nora-Transaction: JSON body with `error` and `message`. `proxied`: the repository is proxied; `package_published`: the path is already published; `open_for_copy`: the transaction is open for a copy"),
         (status = 410, description = "With X-Nora-Transaction: JSON body with `error` and `message`. `committed`: the transaction is committed; `expired`: it is expired"),
         (status = 413, description = "File exceeds deb.max_file_size"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")

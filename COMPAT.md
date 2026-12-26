@@ -640,12 +640,12 @@ people. Repeat a copy call on `source_changed` only:
 | 409 | `open_for_uploads` | A copy with an id that is open for uploads |
 | 409 | `open_for_copy` | An open, an upload or a commit with an id that is open for a copy |
 | 409 | `copy_of_another_source` | The id is of a copy of another source |
-| 409 | `proxied` | A transaction or copy call that names a repo in `[rpm.proxies]` or `[deb.proxies]` |
+| 409 | `proxied` | The call names a repo in `[rpm.proxies]` or `[deb.proxies]` |
 | 409 | `committed` | A `DELETE` of a committed transaction |
 | 410 | `committed` | An upload or a copy with an id that a commit of uploads used, or an upload with the id of a completed copy |
 | 410 | `expired` | The id is expired |
 
-An upload to a proxied repo is `409` with a plain-text body, with the header and without it.
+An upload with no `X-Nora-Transaction` to a proxied repo is `409` with a plain-text body.
 
 Removal of an empty repo. Retention deletes packages and rebuilds the index, so a repo whose last
 package is gone stays as an empty one. A rule with `remove_empty = true` removes it:

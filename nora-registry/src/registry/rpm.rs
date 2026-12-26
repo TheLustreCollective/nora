@@ -878,7 +878,7 @@ async fn upload(
         return StatusCode::NOT_FOUND.into_response();
     }
     if repo_upstream(&state.config.rpm.proxies, &repo).is_some() {
-        return proxied_repo_conflict();
+        return transaction::proxied_upload(&headers);
     }
     if let Err(msg) = validate_package_path(&repo, &path) {
         return (StatusCode::BAD_REQUEST, msg).into_response();

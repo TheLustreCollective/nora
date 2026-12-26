@@ -699,6 +699,7 @@ on_each_registry! {
     a_copy_of_a_changed_source_is_refused_as_json,
     a_copy_onto_other_bytes_is_refused_as_json,
     each_transaction_call_is_refused_as_json,
+    an_upload_to_a_proxied_repository_has_a_code_only_in_a_transaction,
     a_copy_with_an_expired_id_is_410,
     a_copy_with_an_id_that_uploads_committed_is_410,
     a_copy_with_the_id_of_a_copy_of_another_source_is_409_and_changes_nothing,
@@ -2142,6 +2143,28 @@ async fn each_transaction_call_is_refused_as_json(kind: Kind) {
     for (response, status, error) in expected {
         assert_eq!(coded_json(response).await, refused(status, error));
     }
+}
+
+async fn an_upload_to_a_proxied_repository_has_a_code_only_in_a_transaction(kind: Kind) {
+    let repo = proxying(kind, "myrepo");
+
+    let body = kind.body("a", "1.0");
+
+    let staged = repo.stage_call(ID, "a", &body).await;
+
+    assert_eq!(
+        coded_json(staged).await,
+        refused(StatusCode::CONFLICT, "proxied")
+    );
+
+    let plain = send(&repo.ctx.app, Method::PUT, &repo.uri(&kind.path("a")), body).await;
+
+    assert_eq!(plain.status(), StatusCode::CONFLICT);
+
+    assert_eq!(
+        body_bytes(plain).await,
+        "Repository is a pull-through proxy (read-only)"
+    );
 }
 
 async fn a_copy_with_an_expired_id_is_410(kind: Kind) {

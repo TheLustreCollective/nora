@@ -23,7 +23,7 @@ use crate::{
         Config,
     },
     datetime::now_unix,
-    registry::{keys_as_read, read_json_sidecars, SIDECAR_READ_CONCURRENCY},
+    registry::{keys_as_read, proxied_repo_conflict, read_json_sidecars, SIDECAR_READ_CONCURRENCY},
     registry_type::RegistryType,
     signing::RepoSigner,
     storage::{FileMeta, Storage, StorageError},
@@ -949,6 +949,14 @@ pub(super) async fn staged_package<R: HostedRegistry>(
     let transaction = Transaction::new::<R>(storage, repo, &id.0);
 
     storage.stat(&transaction.package_key(path)).await
+}
+
+pub(super) fn proxied_upload(headers: &HeaderMap) -> Response {
+    if headers.contains_key(HEADER) {
+        Refusal::Proxied.into_response()
+    } else {
+        proxied_repo_conflict()
+    }
 }
 
 pub(super) async fn stage<R: HostedRegistry>(
