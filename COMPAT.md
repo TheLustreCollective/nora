@@ -192,7 +192,8 @@ nightly = { url = "https://builds.example.com", revalidate = true }
 `https://releases.hashicorp.com/terraform/1.16.1/terraform_1.16.1_linux_amd64.zip`. The first
 request gets the file as it comes from the upstream, while NORA writes it and then stores it with
 its sha-256 pin and the `X-Nora-Meta-*` annotations of the upstream answer; that response has
-those annotations and no `ETag`, because the hash is known only at the end. Upstream annotations
+those annotations and the `ETag` and `Last-Modified` of the upstream, because the hash is known
+only at the end. Upstream annotations
 that break the annotation rules are dropped with a warning, and the file is stored without them.
 A path below the base URL's own path keeps that path; no query string is sent.
 
@@ -249,17 +250,25 @@ second `GET` is the same file from storage.
 - Redirects are followed (GitHub release assets redirect to another host); the client gets the
   file, never the `Location`. As for every upstream, a hop to an inside address that the
   operator did not name is refused with 502 (#1379).
-- A `Range` request for a file not stored waits for the whole download, then gets its range of the
-  stored file. With `revalidate = true`, for a stored file that changed, a download that breaks
+- An open-ended `Range` (`bytes=N-`) of a file that is being downloaded gets 206 from the bytes as
+  they come, when the upstream declared a length and `If-Range` is absent or names its strong
+  `ETag`; another `If-Range` gets the whole file with 200, and a start at or past the end gets 416.
+  Each other range form, and a file with no declared length, waits for the whole download, then gets
+  its range of the stored file. For these, with `revalidate = true`, for a stored file that changed, a download that breaks
   off gives the range of the stored copy with `x-nora-stale: true`.
 - A client that goes away does not stop a streamed download: the file is stored, and the next
   request gets the stored file.
 - `raw.max_file_size` applies: an upstream file that declares a larger length is answered 413. A
   body with no declared length is stopped when it passes the limit: a streamed response fails, a
   whole download is answered 413. In both cases nothing is stored.
-- `raw.proxy_timeout` (seconds, default 120, `NORA_RAW_PROXY_TIMEOUT`) bounds the whole download,
-  body included, so a large file needs a larger value. A download that fails mid-body fails its
-  response, stores nothing, and the next request downloads again.
+- `raw.proxy_timeout` (seconds, default 120, `NORA_RAW_PROXY_TIMEOUT`) bounds each upstream
+  request, body included.
+- A download that breaks off mid-body goes on from its last byte when the first answer had a strong
+  `ETag` and a declared length: NORA asks for `Range: bytes=N-` after 1 s, 2 s, 4 s, up to 30 s, and
+  takes only a `206` with the same `ETag` and length. A network error, a timeout, 5xx, 429 or an open
+  circuit breaker is asked again until no new byte came for 120 s. With each other answer, or without
+  such an `ETag` and length, the download fails its response, stores nothing, and the next request
+  downloads again; a large file from such an upstream needs a larger `raw.proxy_timeout`.
 - `raw.revalidate_timeout` (seconds, default 5, `NORA_RAW_REVALIDATE_TIMEOUT`, never longer than
   `raw.proxy_timeout`) bounds the time a check of a stored file of a `revalidate = true` prefix
   (`GET` or `HEAD`) waits for the upstream headers; when they have not come by then, the check
@@ -271,12 +280,12 @@ second `GET` is the same file from storage.
 - `PUT` under a prefix answers 409. `DELETE` removes the stored copy (and its validators, with
   `revalidate = true`), so the next `GET` fetches the file again; `DELETE` of a file not stored is
   404.
-- `HEAD` of a file not stored sends `HEAD` to the upstream and answers with its `Content-Length`
-  and `X-Nora-Meta-*` annotations, with no `ETag`; nothing is stored and no download starts. A
+- `HEAD` of a file not stored sends `HEAD` to the upstream and answers with its `Content-Length`,
+  `ETag`, `Last-Modified` and `X-Nora-Meta-*` annotations; nothing is stored and no download starts. A
   declared length above `raw.max_file_size` is 413. `HEAD` of a stored file answers from storage without `revalidate`.
   With `revalidate = true` it sends `HEAD` to the upstream on the same validators: `304` answers
   from the stored file, a failure from the stored file with `x-nora-stale: true`; `200` answers
-  with the upstream's `Content-Length` and annotations and no `ETag`, and stores nothing; `404` or
+  with the upstream's `Content-Length`, validators and annotations, and stores nothing; `404` or
   `410` removes the stored copy and answers 404.
 - The curation blocklist applies before the upstream is asked. A path in an internal namespace is
   served from storage only and never asked of the upstream.
