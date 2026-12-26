@@ -1158,7 +1158,7 @@ pub async fn rpm_repomd() {}
         (status = 400, description = "Malformed digest"),
         (status = 404, description = "NORA kept no repomd.xml with this sha256 and, for a proxied repo, got none from the upstream at the same pinned path; for a hosted repo also: a file it names is not stored"),
         (status = 500, description = "The kept copy does not match its sha256"),
-        (status = 502, description = "Proxied repo: the upstream answered the pinned path with other bytes, or a file the index names could not be fetched or stored; the files stored so far stay, so a retry goes on from there"),
+        (status = 502, description = "Proxied repo: the upstream answered the pinned path with other bytes, or a file the index names could not be fetched with the sha256 it lists, or stored; the files stored so far stay, so a retry goes on from there"),
         (status = 503, description = "Proxied repo: upstream circuit breaker open"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
@@ -1176,9 +1176,12 @@ pub async fn rpm_pinned_repomd() {}
         ("path" = String, Path, description = "Package or repodata path")
     ),
     responses(
-        (status = 200, description = "The answer of GET /rpm/{repo}/{path}"),
+        (status = 200, description = "Proxied repo: a repodata file the pinned repomd.xml lists with a sha256, with the listed bytes and Cache-Control: max-age=31536000, immutable; for any other path the answer of GET /rpm/{repo}/{path}"),
         (status = 400, description = "Malformed digest or empty path"),
-        (status = 404, description = "File not found; repodata/repomd.xml.asc is always 404, no signature is kept by digest"),
+        (status = 404, description = "File not found, or a repodata path of a proxied repo under a digest nobody holds; repodata/repomd.xml.asc is always 404, no signature is kept by digest"),
+        (status = 500, description = "The kept repomd.xml does not match its sha256"),
+        (status = 502, description = "Proxied repo: no source has the file with the listed sha256, or the pinned repomd.xml cannot be read"),
+        (status = 503, description = "Proxied repo: upstream circuit breaker open"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
 )]

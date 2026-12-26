@@ -1472,7 +1472,7 @@ async fn get_rpm_detail(storage: &Storage, repo: &str, show_all: bool) -> Packag
     let keys = storage.list(&prefix).await.unwrap_or_default();
     let mut versions = Vec::new();
 
-    for key in &keys {
+    for key in keys.iter().filter(|key| key.ends_with(".json")) {
         let Ok(data) = storage.get(key).await else {
             continue;
         };

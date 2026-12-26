@@ -511,16 +511,19 @@ store with no upstream request. A client that pins a repo state:
 
 - `200`: the kept bytes, unchanged, with `Cache-Control: max-age=31536000, immutable`. Each
   file this index names is stored; for a proxied repo, a missing one was fetched from the
-  upstream and stored first.
+  upstream and stored first, and each file the index lists with a `sha256` checksum is stored
+  with these bytes.
 - `404`: NORA kept no `repomd.xml` with this sha256 and, for a proxied repo, got none from the
   upstream (see below). For a hosted repo also: a file the index names is not stored.
 - `500`: the kept copy does not match its sha256.
 - `502` (proxied repo): the upstream answered the pinned path with other bytes, which are not
-  stored, or a file the index names could not be fetched or stored (an upstream `404` too). The
+  stored, or a file the index names could not be fetched or stored (an upstream `404` too), or
+  the upstream has it only with other bytes than the listed `sha256`. The
   files stored before the failure stay, so the next request goes on from there. Also `502`,
   with nothing fetched: the index is not one well-formed XML document with a `repomd` root, an
-  element in it has an `xml:base`, or one of its `<location>` elements has no `href` or names a
-  package or a file outside `repodata/`.
+  element in it has an `xml:base`, one of its `<location>` elements has no `href` or names a
+  package or a file outside `repodata/`, a `sha256` checksum in it is malformed, or it lists one
+  file with two different `sha256`.
 
 For a proxied repo of which NORA kept no copy, it asks the upstream at the same pinned path
 (`{upstream}/@sha256:{digest}/repodata/repomd.xml`), keeps an answer whose sha256 is `{digest}`,
@@ -529,18 +532,31 @@ only the other one holds. An upstream that is not a NORA answers `404` there, an
 one that answers `200` with an error page gives `502`. Any other upstream failure is answered as
 for a metadata file NORA holds no copy of.
 
-Every other path under the pin is the answer of the same path without it.
+For a proxied repo, a `repodata/` file that the pinned index lists with a `sha256` checksum is
+served with the listed bytes, never others, and with
+`Cache-Control: max-age=31536000, immutable`: from the copy NORA keeps by that sha256, else from
+the stored current file when it still matches, else from the upstream at the same pinned path
+(`{upstream}/@sha256:{digest}/…`), else from the upstream at the plain path. So a pin stays whole
+when the upstream uses fixed names such as `repodata/primary.xml.gz` and replaces the file. When
+no source has the listed bytes, the answer is `502`, nothing is stored, and the current file
+stays as it is. A `repodata/` path under a pin whose index NORA does not have and cannot get has
+the answer of that index (`404` or another failure), not the current file.
+
+Every other path under the pin is the answer of the same path without it: a package, a file the
+index does not list, and a file it lists only with a checksum of another type.
 `HEAD` of the pinned index reads or fetches the index as `GET` does, but not the files it names.
-Limits:
+`HEAD` of a listed file answers from the store and does not fetch the file. Limits:
 
 - No signature is kept by digest: `repodata/repomd.xml.asc` under a pin is `404`, so
   `repo_gpgcheck` cannot be used with a pin.
-- A repodata file without a sha256 name resolves to the current copy.
+- A repodata file without a sha256 name that is listed only with a checksum of another type (such
+  as `sha512`) resolves to the current copy.
 - A package that was never pulled before the upstream removed it is `404`.
 - A pin holds what NORA has stored. The files a pinned index names are fetched on the first
   request for it, so ask for the pinned index soon after NORA served it: a file the upstream
   has since removed and NORA never stored is `502`.
-- Nothing is pruned: kept `repomd.xml` copies and old repodata files stay in storage (#1412).
+- Nothing is pruned: kept `repomd.xml` copies, the copies of the files they list and old
+  repodata files stay in storage (#1412).
   A rebuild of a hosted repo prunes no repodata file that a kept `repomd.xml` names.
 - Hosted repo: a pin holds the index and the repodata files it names, not the packages. A
   package is the current one: a package deleted or replaced since is `404` or the new bytes.

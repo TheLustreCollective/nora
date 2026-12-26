@@ -21,11 +21,11 @@ use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::config::registry::{repo_upstream, RepoProxyEntry, RepoUpstream};
 use crate::config::{Config, UpstreamAuth};
-use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
+use crate::registry::repo_pin::{self, listed_copy, KeptIndex, RepoPath, Sha256Hex};
 use crate::registry::transaction::{
     self, HostedRegistry, PackageRecord, StagedPackage, TransactionId,
 };
-use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
+use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict, RepoProxyFile};
 use crate::registry_type::RegistryType;
 use crate::signing::RepoSigner;
 use crate::storage::Storage;
@@ -113,7 +113,7 @@ const REPOMD_SIGNATURE: &str = "repodata/repomd.xml.asc";
 enum ProxiedFile {
     Package,
     Repomd,
-    HashedRepodata,
+    HashedRepodata(Sha256Hex),
     Metadata,
 }
 
@@ -122,9 +122,8 @@ impl ProxiedFile {
         let hashed = path
             .strip_prefix(&format!("{REPODATA}/"))
             .and_then(|name| name.split_once('-'))
-            .is_some_and(|(hex, rest)| {
-                Sha256Hex::parse(hex).is_some() && !rest.is_empty() && !rest.contains('/')
-            });
+            .filter(|(_, rest)| !rest.is_empty() && !rest.contains('/'))
+            .and_then(|(hex, _)| Sha256Hex::parse(hex));
         let lower = path.to_ascii_lowercase();
         // A package is a package whatever its name: the size limit and the quarantine of the
         // package path hold for `repodata/<sha256>-x.rpm` too.
@@ -132,8 +131,8 @@ impl ProxiedFile {
             Self::Repomd
         } else if lower.ends_with(".rpm") || lower.ends_with(".drpm") {
             Self::Package
-        } else if hashed {
-            Self::HashedRepodata
+        } else if let Some(sha256) = hashed {
+            Self::HashedRepodata(sha256)
         } else {
             Self::Metadata
         }
@@ -144,6 +143,7 @@ enum RepoRequest<'a> {
     Live(&'a str),
     PinnedIndex(Sha256Hex),
     PinnedSignature,
+    PinnedRepodata(Sha256Hex, &'a str),
 }
 
 impl<'a> RepoRequest<'a> {
@@ -152,9 +152,20 @@ impl<'a> RepoRequest<'a> {
             RepoPath::Live(path) => Self::Live(path),
             RepoPath::Pinned(digest, REPOMD) => Self::PinnedIndex(digest),
             RepoPath::Pinned(_, REPOMD_SIGNATURE) => Self::PinnedSignature,
+            RepoPath::Pinned(digest, rest) if is_repodata_file(rest) => {
+                Self::PinnedRepodata(digest, rest)
+            }
             RepoPath::Pinned(_, rest) => Self::Live(rest),
         })
     }
+}
+
+fn is_repodata_file(path: &str) -> bool {
+    path.starts_with(&format!("{REPODATA}/"))
+        && matches!(
+            ProxiedFile::of(path),
+            ProxiedFile::HashedRepodata(_) | ProxiedFile::Metadata
+        )
 }
 
 struct Repomd<'a>(&'a str);
@@ -179,6 +190,13 @@ fn sidecar_prefix(repo: &str) -> String {
 
 fn sidecar_key(repo: &str, path: &str) -> String {
     format!("{}{path}.json", sidecar_prefix(repo))
+}
+
+fn repodata_copy_key(repo: &str, path: &str, sha256: &Sha256Hex) -> String {
+    match ProxiedFile::of(path) {
+        ProxiedFile::HashedRepodata(named) if named == *sha256 => package_key(repo, path),
+        _ => format!("{}{REPODATA}/{sha256}", sidecar_prefix(repo)),
+    }
 }
 
 fn repomd_key(repo: &str) -> String {
@@ -857,7 +875,7 @@ async fn kept_repodata(storage: &crate::Storage, repo: &str) -> Result<Vec<Strin
     Ok(kept
         .iter()
         .filter_map(|(_, index)| pinned_repodata(index).ok())
-        .flatten()
+        .flat_map(BTreeMap::into_keys)
         .map(|href| package_key(repo, &href))
         .collect())
 }
@@ -1034,9 +1052,13 @@ async fn proxied_get(
             }
             Err(response) => response,
         },
-        ProxiedFile::HashedRepodata => file.immutable_metadata(None).await,
+        ProxiedFile::HashedRepodata(_) => file.immutable_metadata(None).await,
         ProxiedFile::Metadata => file.metadata(state.config.rpm.metadata_ttl).await,
     }
+}
+
+fn upstream_url(entry: &RepoUpstream<'_>, path: &str) -> String {
+    format!("{}/{}", entry.url().trim_end_matches('/'), path)
 }
 
 fn proxy_file<'a>(
@@ -1044,7 +1066,7 @@ fn proxy_file<'a>(
     repo: &str,
     entry: &'a RepoUpstream<'a>,
     path: &str,
-) -> Option<crate::registry::RepoProxyFile<'a>> {
+) -> Option<RepoProxyFile<'a>> {
     let key = package_key(repo, path);
     if !crate::registry::rpm_upstream_path_ok(path)
         || validate_storage_key(&key).is_err()
@@ -1060,14 +1082,14 @@ fn upstream_file<'a>(
     repo: &str,
     entry: &'a RepoUpstream<'a>,
     path: &str,
-) -> crate::registry::RepoProxyFile<'a> {
-    crate::registry::RepoProxyFile {
+) -> RepoProxyFile<'a> {
+    RepoProxyFile {
         state,
         registry: "rpm",
         rt: crate::registry_type::RegistryType::Rpm,
         display: format!("{repo}/{path}"),
         key: package_key(repo, path),
-        url: format!("{}/{}", entry.url().trim_end_matches('/'), path),
+        url: upstream_url(entry, path),
         auth: entry.auth().map(UpstreamAuth::Basic),
         timeout_secs: state.config.rpm.proxy_timeout,
         content_type: content_type(path),
@@ -1086,12 +1108,43 @@ enum UnservablePin {
     Xml(#[from] quick_xml::Error),
     #[error("an element has a malformed attribute: {0}")]
     Attribute(#[from] quick_xml::events::attributes::AttrError),
-    #[error("a location href is not UTF-8: {0}")]
+    #[error("a value is not UTF-8: {0}")]
     Utf8(#[from] std::str::Utf8Error),
-    #[error("a location href has a reference that cannot be read: {0}")]
+    #[error("an attribute has a reference that cannot be read: {0}")]
     Escape(#[from] quick_xml::escape::EscapeError),
     #[error("{0}")]
     Shape(&'static str),
+}
+
+#[derive(Default)]
+struct DataElement {
+    hrefs: Vec<String>,
+    sha256: Option<String>,
+    in_sha256: bool,
+}
+
+impl DataElement {
+    fn list_in(self, files: &mut BTreeMap<String, Option<Sha256Hex>>) -> Result<(), UnservablePin> {
+        use UnservablePin::Shape;
+        let sha256 = self
+            .sha256
+            .map(|hex| {
+                Sha256Hex::parse(&hex.trim().to_ascii_lowercase())
+                    .ok_or(Shape("a sha256 checksum is not one sha256"))
+            })
+            .transpose()?;
+        for href in self.hrefs {
+            let listed = files.entry(href).or_default();
+            match (&listed, &sha256) {
+                (Some(one), Some(other)) if one != other => {
+                    return Err(Shape("a file is listed with two different sha256"));
+                }
+                (_, Some(_)) => listed.clone_from(&sha256),
+                (_, None) => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The files a kept `repomd.xml` names, when each is a metadata file under `repodata/`; else why not.
@@ -1105,19 +1158,30 @@ enum UnservablePin {
 /// Only metadata under `repodata/` is filled: it is what an index names, and proxy-cache eviction
 /// leaves it, so what the fill found stored is still stored when the pin answers. A package would
 /// come in here past the size limit and the quarantine of the package path.
-fn pinned_repodata(index: &[u8]) -> Result<Vec<String>, UnservablePin> {
+fn pinned_repodata(index: &[u8]) -> Result<BTreeMap<String, Option<Sha256Hex>>, UnservablePin> {
     use quick_xml::events::Event;
     use UnservablePin::Shape;
     let mut reader = quick_xml::Reader::from_reader(index);
     reader.config_mut().check_end_names = true;
     let (mut depth, mut roots) = (0usize, 0usize);
-    let mut hrefs = Vec::new();
+    let mut files = BTreeMap::new();
+    let mut data = DataElement::default();
     loop {
+        if depth <= 1 {
+            std::mem::take(&mut data).list_in(&mut files)?;
+        }
         let (element, empty) = match reader.read_event()? {
             Event::Start(e) => (e, false),
             Event::Empty(e) => (e, true),
             Event::End(_) => {
                 depth = depth.saturating_sub(1);
+                data.in_sha256 &= depth > 2;
+                continue;
+            }
+            Event::Text(text) if data.in_sha256 => {
+                data.sha256
+                    .get_or_insert_default()
+                    .push_str(std::str::from_utf8(&text)?);
                 continue;
             }
             // An empty body or an error page is no index, even if its sha256 was kept.
@@ -1141,6 +1205,7 @@ fn pinned_repodata(index: &[u8]) -> Result<Vec<String>, UnservablePin> {
                 return Err(Shape("the index has no single repomd root element"));
             }
         }
+        let checksum = depth == 2 && element.local_name().as_ref() == b"checksum";
         if !empty {
             depth += 1;
         }
@@ -1155,6 +1220,13 @@ fn pinned_repodata(index: &[u8]) -> Result<Vec<String>, UnservablePin> {
                     let raw = std::str::from_utf8(&attr.value)?;
                     href = Some(quick_xml::escape::unescape(raw)?.into_owned());
                 }
+                b"type" if checksum => {
+                    let raw = std::str::from_utf8(&attr.value)?;
+                    if quick_xml::escape::unescape(raw)?.eq_ignore_ascii_case("sha256") {
+                        data.sha256.get_or_insert_default();
+                        data.in_sha256 = !empty;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1162,16 +1234,12 @@ fn pinned_repodata(index: &[u8]) -> Result<Vec<String>, UnservablePin> {
             continue;
         }
         let href = href.ok_or(Shape("a location has no href"))?;
-        let metadata = matches!(
-            ProxiedFile::of(&href),
-            ProxiedFile::HashedRepodata | ProxiedFile::Metadata
-        );
-        if !href.starts_with(&format!("{REPODATA}/")) || !metadata {
+        if !is_repodata_file(&href) {
             return Err(Shape("a location names no metadata file under repodata/"));
         }
-        hrefs.push(href);
+        data.hrefs.push(href);
     }
-    Ok(hrefs)
+    Ok(files)
 }
 
 async fn pinned_repomd(
@@ -1184,39 +1252,116 @@ async fn pinned_repomd(
     repo_pin::read_kept_or_upstream(upstream, &Repomd(repo), digest).await
 }
 
+async fn pinned_listing(
+    state: &AppState,
+    repo: &str,
+    entry: &RepoUpstream<'_>,
+    digest: &Sha256Hex,
+) -> Result<(Bytes, BTreeMap<String, Option<Sha256Hex>>), Response> {
+    let body = pinned_repomd(state, repo, entry, digest).await?;
+    let files = pinned_repodata(&body).map_err(|why| {
+        tracing::warn!(repo = %repo, digest = %digest, reason = %why, "rpm: a kept repomd.xml cannot be served as a pin");
+        StatusCode::BAD_GATEWAY.into_response()
+    })?;
+    Ok((body, files))
+}
+
 async fn pinned_index(
     state: &AppState,
     repo: &str,
     entry: &RepoUpstream<'_>,
     digest: &Sha256Hex,
-) -> Response {
-    let body = match pinned_repomd(state, repo, entry, digest).await {
-        Ok(body) => body,
-        Err(response) => return response,
-    };
-    let hrefs = match pinned_repodata(&body) {
-        Ok(hrefs) => hrefs,
-        Err(why) => {
-            tracing::warn!(repo = %repo, digest = %digest, reason = %why, "rpm: a kept repomd.xml cannot be served as a pin");
-            return StatusCode::BAD_GATEWAY.into_response();
-        }
-    };
-    let mut files = Vec::with_capacity(hrefs.len());
-    for href in &hrefs {
-        let Some(file) = proxy_file(state, repo, entry, href) else {
-            tracing::warn!(repo = %repo, href = %href, "rpm: pinned repomd.xml names a path that is not proxied");
-            return StatusCode::BAD_GATEWAY.into_response();
+) -> Result<Bytes, Response> {
+    let (body, listed) = pinned_listing(state, repo, entry, digest).await?;
+    let mut files = Vec::with_capacity(listed.len());
+    for (path, sha256) in &listed {
+        let Some(file) = proxy_file(state, repo, entry, path) else {
+            tracing::warn!(repo = %repo, href = %path, "rpm: pinned repomd.xml names a path that is not proxied");
+            return Err(StatusCode::BAD_GATEWAY.into_response());
         };
-        files.push(file);
+        files.push((path, sha256, file));
     }
-    for file in files {
-        if state.storage.stat(&file.key).await.is_none() {
-            if let Err(response) = file.store(None).await {
-                return response;
+    for (path, sha256, file) in files {
+        match sha256 {
+            Some(sha256) => {
+                listed_file(file, repo, entry, digest, path, sha256).await?;
             }
+            None if state.storage.stat(&file.key).await.is_none() => {
+                file.store(None).await?;
+            }
+            None => {}
         }
     }
-    repo_pin::immutable_response(content_type(REPOMD), body)
+    Ok(body)
+}
+
+async fn listed_file(
+    live: RepoProxyFile<'_>,
+    repo: &str,
+    entry: &RepoUpstream<'_>,
+    digest: &Sha256Hex,
+    path: &str,
+    sha256: &Sha256Hex,
+) -> Result<Bytes, Response> {
+    let storage = &live.state.storage;
+    let copy_key = repodata_copy_key(repo, path, sha256);
+    if let Some(body) = listed_copy(storage, &copy_key, sha256).await {
+        return Ok(body);
+    }
+    let stored = listed_copy(storage, &live.key, sha256).await;
+    let copy = RepoProxyFile {
+        key: copy_key,
+        ..live
+    };
+    if let Some(body) = stored {
+        return copy.store_fetched(body, None).await;
+    }
+    let pinned = format!("@sha256:{digest}/{path}");
+    let urls = [&pinned, path].map(|path| upstream_url(entry, path));
+    repo_pin::store_listed(copy, urls, sha256).await
+}
+
+async fn pinned_repodata_get(
+    state: &AppState,
+    repo: &str,
+    entry: &RepoUpstream<'_>,
+    digest: &Sha256Hex,
+    path: &str,
+) -> Result<Response, Response> {
+    let Some(file) = proxy_file(state, repo, entry, path) else {
+        return Err(StatusCode::BAD_REQUEST.into_response());
+    };
+    let (_, mut listed) = pinned_listing(state, repo, entry, digest).await?;
+    let Some(sha256) = listed.remove(path).flatten() else {
+        return Ok(proxied_get(state, repo, entry, path).await);
+    };
+    let body = listed_file(file, repo, entry, digest, path, &sha256).await?;
+    Ok(repo_pin::immutable_response(content_type(path), body))
+}
+
+async fn pinned_repodata_head(
+    state: &AppState,
+    repo: &str,
+    entry: &RepoUpstream<'_>,
+    digest: &Sha256Hex,
+    path: &str,
+) -> Result<Option<Response>, Response> {
+    let Some(file) = proxy_file(state, repo, entry, path) else {
+        return Err(StatusCode::BAD_REQUEST.into_response());
+    };
+    let (_, mut listed) = pinned_listing(state, repo, entry, digest).await?;
+    let Some(sha256) = listed.remove(path).flatten() else {
+        return Ok(None);
+    };
+    let copy_key = repodata_copy_key(repo, path, &sha256);
+    let stored = match listed_copy(&state.storage, &copy_key, &sha256).await {
+        Some(body) => Some(body),
+        None => listed_copy(&state.storage, &file.key, &sha256).await,
+    };
+    Ok(Some(head_response(
+        stored.map(|body| body.len() as u64),
+        content_type(path),
+    )))
 }
 
 async fn hosted_pinned_index(
@@ -1228,12 +1373,12 @@ async fn hosted_pinned_index(
     else {
         return Err(StatusCode::NOT_FOUND.into_response());
     };
-    let hrefs = pinned_repodata(&body).map_err(|why| {
+    let files = pinned_repodata(&body).map_err(|why| {
         tracing::error!(repo = %repo, digest = %digest, reason = %why, "rpm: a kept repomd.xml cannot be served as a pin");
         StatusCode::INTERNAL_SERVER_ERROR.into_response()
     })?;
-    for href in &hrefs {
-        if state.storage.stat(&package_key(repo, href)).await.is_none() {
+    for path in files.keys() {
+        if state.storage.stat(&package_key(repo, path)).await.is_none() {
             return Err(StatusCode::NOT_FOUND.into_response());
         }
     }
@@ -1252,14 +1397,22 @@ async fn download(
         return match RepoRequest::parse(&path) {
             Some(RepoRequest::Live(path)) => proxied_get(&state, &repo, entry, path).await,
             Some(RepoRequest::PinnedIndex(digest)) => {
-                pinned_index(&state, &repo, entry, &digest).await
+                match pinned_index(&state, &repo, entry, &digest).await {
+                    Ok(body) => repo_pin::immutable_response(content_type(REPOMD), body),
+                    Err(response) => response,
+                }
             }
             Some(RepoRequest::PinnedSignature) => StatusCode::NOT_FOUND.into_response(),
+            Some(RepoRequest::PinnedRepodata(digest, path)) => {
+                match pinned_repodata_get(&state, &repo, entry, &digest, path).await {
+                    Ok(response) | Err(response) => response,
+                }
+            }
             None => StatusCode::BAD_REQUEST.into_response(),
         };
     }
     let path = match RepoRequest::parse(&path) {
-        Some(RepoRequest::Live(path)) => path,
+        Some(RepoRequest::Live(path) | RepoRequest::PinnedRepodata(_, path)) => path,
         Some(RepoRequest::PinnedIndex(digest)) => {
             return match hosted_pinned_index(&state, &repo, &digest).await {
                 Ok(body) => repo_pin::immutable_response(content_type(REPOMD), body),
@@ -1392,6 +1545,13 @@ async fn check_exists(
             return repo_pin::head_index(index, content_type(REPOMD));
         }
         Some(RepoRequest::PinnedSignature) => return StatusCode::NOT_FOUND.into_response(),
+        Some(RepoRequest::PinnedRepodata(digest, path)) => match upstream {
+            Some(entry) => match pinned_repodata_head(&state, &repo, entry, &digest, path).await {
+                Ok(Some(response)) | Err(response) => return response,
+                Ok(None) => path,
+            },
+            None => path,
+        },
         None => return StatusCode::BAD_REQUEST.into_response(),
     };
     // A package of a proxied repo under an active quarantine: the decision GET takes on a cache
@@ -3604,11 +3764,23 @@ mod repodata_proxy_tests {
             .put(&kept_key(b"<repomd/>"), b"<repomd/>")
             .await
             .unwrap();
-        let file = kept_key(b"<repomd/>").replace("rpm/fedora/", "");
+        ctx.state
+            .storage
+            .put(&copy_key(b"primary"), b"primary")
+            .await
+            .unwrap();
+        let repomd = kept_key(b"<repomd/>").replace("rpm/fedora/", "");
+        let copy = copy_key(b"primary").replace("rpm/fedora/", "");
 
-        assert_eq!(get(&ctx, &file).await.0, StatusCode::BAD_REQUEST);
-        let head = send(&ctx.app, Method::HEAD, &format!("/rpm/fedora/{file}"), "").await;
-        assert_eq!(head.status(), StatusCode::BAD_REQUEST);
+        for file in [
+            &repomd,
+            &copy,
+            &pinned(b"<repomd/>", &repomd),
+            &pinned(b"<repomd/>", &copy),
+        ] {
+            assert_eq!(get(&ctx, file).await.0, StatusCode::BAD_REQUEST, "{file}");
+            assert_eq!(head(&ctx, file).await.0, StatusCode::BAD_REQUEST, "{file}");
+        }
     }
 
     #[tokio::test]
@@ -3618,6 +3790,8 @@ mod repodata_proxy_tests {
         let storage = &ctx.state.storage;
         let key = kept_key(b"<repomd/>");
         storage.put(&key, b"<repomd/>").await.unwrap();
+        let copy = copy_key(b"primary");
+        storage.put(&copy, b"primary").await.unwrap();
         storage
             .put("rpm/fedora/Packages/a-1.0-1.x86_64.rpm", &[0u8; 64])
             .await
@@ -3644,6 +3818,7 @@ mod repodata_proxy_tests {
         .await;
 
         assert_eq!(&storage.get(&key).await.unwrap()[..], b"<repomd/>");
+        assert_eq!(&storage.get(&copy).await.unwrap()[..], b"primary");
     }
 
     #[tokio::test]
@@ -3691,6 +3866,35 @@ mod repodata_proxy_tests {
             .map(|f| format!("<data><location href=\"{f}\"/></data>"))
             .collect();
         format!("<repomd>{data}</repomd>").into_bytes()
+    }
+
+    const FIXED: &str = "repodata/primary.xml.gz";
+
+    fn listing(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let data: String = files
+            .iter()
+            .map(|(file, body)| {
+                format!(
+                    "<data><checksum type=\"sha256\">{}</checksum><location href=\"{file}\"/></data>",
+                    digest(body)
+                )
+            })
+            .collect();
+        format!("<repomd>{data}</repomd>").into_bytes()
+    }
+
+    fn copy_key(body: &[u8]) -> String {
+        format!("rpm/fedora/.nora-meta/repodata/{}", digest(body))
+    }
+
+    async fn copies(ctx: &TestContext) -> Vec<String> {
+        let prefix = "rpm/fedora/.nora-meta/repodata/";
+        ctx.state.storage.list(prefix).await.unwrap()
+    }
+
+    async fn stored(ctx: &TestContext, file: &str) -> Vec<u8> {
+        let key = format!("rpm/fedora/{file}");
+        ctx.state.storage.get(&key).await.unwrap().to_vec()
     }
 
     fn digest(body: &[u8]) -> String {
@@ -4072,6 +4276,299 @@ mod repodata_proxy_tests {
             get(&ctx, &pinned(&v1, PRIMARY)).await,
             (StatusCode::OK, b"primary v1".to_vec())
         );
+    }
+
+    #[tokio::test]
+    async fn a_pin_keeps_its_index_file_of_a_fixed_name_after_the_upstream_moved_on() {
+        let up = MockServer::start().await;
+        let v1 = listing(&[(FIXED, b"primary v1")]);
+        serving(&up, REPOMD, &v1, 1).await;
+        serving(&up, FIXED, b"primary v1", 1).await;
+        let (ctx, _) = context(&up, |_| {});
+        assert_eq!(get(&ctx, REPOMD).await, (StatusCode::OK, v1.clone()));
+        assert_eq!(
+            get(&ctx, &pinned(&v1, REPOMD)).await,
+            (StatusCode::OK, v1.clone())
+        );
+
+        up.reset().await;
+        let v2 = listing(&[(FIXED, b"primary v2")]);
+        serving(&up, REPOMD, &v2, 1).await;
+        serving(&up, FIXED, b"primary v2", 2).await;
+        assert_eq!(get(&ctx, REPOMD).await, (StatusCode::OK, v2));
+        let live = (StatusCode::OK, b"primary v2".to_vec());
+        assert_eq!(get(&ctx, FIXED).await, live);
+        await_stored(&ctx, &format!("rpm/fedora/{FIXED}")).await;
+
+        assert_eq!(
+            get(&ctx, &pinned(&v1, FIXED)).await,
+            (StatusCode::OK, b"primary v1".to_vec())
+        );
+        let file = format!("/rpm/fedora/{}", pinned(&v1, FIXED));
+        let resp = send(&ctx.app, Method::GET, &file, "").await;
+        for (name, value) in [
+            ("cache-control", "max-age=31536000, immutable"),
+            ("content-type", "application/gzip"),
+        ] {
+            assert_eq!(resp.headers().get(name).unwrap(), value);
+        }
+        assert_eq!(get(&ctx, &pinned(&v1, REPOMD)).await, (StatusCode::OK, v1));
+        assert_eq!(get(&ctx, FIXED).await, live);
+    }
+
+    #[tokio::test]
+    async fn a_listed_file_nobody_has_any_more_is_502_and_the_live_copy_stays() {
+        let up = MockServer::start().await;
+        let v1 = listing(&[(FIXED, b"primary v1")]);
+        serving(&up, &pinned(&v1, FIXED), b"primary v3", 2).await;
+        serving(&up, FIXED, b"primary v3", 2).await;
+        let (ctx, _) = context(&up, |_| {});
+        keep(&ctx, &v1).await;
+        store(&ctx, FIXED, b"primary v2").await;
+
+        for file in [FIXED, REPOMD] {
+            let (status, served) = get(&ctx, &pinned(&v1, file)).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{file}");
+            assert!(served.is_empty(), "{file}");
+        }
+        assert_eq!(copies(&ctx).await, [""; 0]);
+        assert_eq!(stored(&ctx, FIXED).await, b"primary v2");
+    }
+
+    #[tokio::test]
+    async fn a_matching_live_file_is_kept_as_the_copy_with_no_upstream_request() {
+        for first_read in [FIXED, REPOMD] {
+            let up = asking_nothing().await;
+            let (ctx, _) = context(&up, |_| {});
+            let v1 = listing(&[(FIXED, b"primary v1")]);
+            keep(&ctx, &v1).await;
+            store(&ctx, FIXED, b"primary v1").await;
+
+            assert_eq!(get(&ctx, &pinned(&v1, first_read)).await.0, StatusCode::OK);
+            assert_eq!(copies(&ctx).await, [copy_key(b"primary v1")]);
+            store(&ctx, FIXED, b"primary v2").await;
+            assert_eq!(
+                get(&ctx, &pinned(&v1, FIXED)).await,
+                (StatusCode::OK, b"primary v1".to_vec())
+            );
+            assert_eq!(stored(&ctx, FIXED).await, b"primary v2");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listed_file_is_asked_at_the_pinned_path_then_at_the_plain_one() {
+        let v1 = listing(&[(FIXED, b"primary v1")]);
+        let at_the_pin = format!("/{}", pinned(&v1, FIXED));
+        let plain = format!("/{FIXED}");
+        for (served_at, asked) in [
+            (&at_the_pin, vec![&at_the_pin]),
+            (&plain, vec![&at_the_pin, &plain]),
+        ] {
+            let up = MockServer::start().await;
+            serving(&up, &served_at[1..], b"primary v1", 1).await;
+            let (ctx, _) = context(&up, |_| {});
+            keep(&ctx, &v1).await;
+
+            for _ in 0..2 {
+                assert_eq!(
+                    get(&ctx, &pinned(&v1, FIXED)).await,
+                    (StatusCode::OK, b"primary v1".to_vec())
+                );
+            }
+            let requests = up.received_requests().await.unwrap();
+            let paths: Vec<&str> = requests.iter().map(|r| r.url.path()).collect();
+            assert_eq!(paths, asked);
+            assert_eq!(copies(&ctx).await, [copy_key(b"primary v1")]);
+            let live = format!("rpm/fedora/{FIXED}");
+            assert!(ctx.state.storage.stat(&live).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_named_by_its_listed_sha256_is_its_own_copy() {
+        let hashed = format!("repodata/{}-primary.xml.gz", digest(b"primary"));
+        let body = listing(&[(&hashed, b"primary")]);
+        let up = asking_nothing().await;
+        let (ctx, _) = context(&up, |_| {});
+        keep(&ctx, &body).await;
+        store(&ctx, &hashed, b"primary").await;
+        for (file, served) in [(REPOMD, &body[..]), (&hashed, b"primary")] {
+            assert_eq!(
+                get(&ctx, &pinned(&body, file)).await,
+                (StatusCode::OK, served.to_vec())
+            );
+        }
+        assert_eq!(copies(&ctx).await, [""; 0]);
+
+        let up = MockServer::start().await;
+        serving(&up, &hashed, b"primary", 1).await;
+        let (ctx, _) = context(&up, |_| {});
+        keep(&ctx, &body).await;
+        store(&ctx, &hashed, b"broken").await;
+        for _ in 0..2 {
+            assert_eq!(
+                get(&ctx, &pinned(&body, &hashed)).await,
+                (StatusCode::OK, b"primary".to_vec())
+            );
+        }
+        assert_eq!(stored(&ctx, &hashed).await, b"primary");
+        assert_eq!(copies(&ctx).await, [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_file_named_by_another_sha256_is_kept_by_the_listed_one() {
+        let up = asking_nothing().await;
+        let (ctx, _) = context(&up, |_| {});
+        let body = listing(&[(PRIMARY, b"primary")]);
+        keep(&ctx, &body).await;
+        store(&ctx, PRIMARY, b"primary").await;
+
+        assert_eq!(
+            get(&ctx, &pinned(&body, PRIMARY)).await,
+            (StatusCode::OK, b"primary".to_vec())
+        );
+        assert_eq!(copies(&ctx).await, [copy_key(b"primary")]);
+    }
+
+    #[tokio::test]
+    async fn a_broken_copy_is_never_served_and_is_written_again() {
+        let up = asking_nothing().await;
+        let (ctx, _) = context(&up, |_| {});
+        let body = listing(&[(FIXED, b"primary")]);
+        keep(&ctx, &body).await;
+        let copy = copy_key(b"primary");
+        ctx.state.storage.put(&copy, b"broken").await.unwrap();
+        assert_eq!(
+            head(&ctx, &pinned(&body, FIXED)).await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        store(&ctx, FIXED, b"primary").await;
+        assert_eq!(
+            get(&ctx, &pinned(&body, FIXED)).await,
+            (StatusCode::OK, b"primary".to_vec())
+        );
+        assert_eq!(&ctx.state.storage.get(&copy).await.unwrap()[..], b"primary");
+    }
+
+    #[tokio::test]
+    async fn head_of_a_listed_file_gives_the_length_of_the_listed_bytes_with_no_fetch() {
+        let up = asking_nothing().await;
+        let (ctx, _) = context(&up, |_| {});
+        let body = listing(&[(FIXED, b"primary v1")]);
+        let file = pinned(&body, FIXED);
+        keep(&ctx, &body).await;
+        store(&ctx, FIXED, b"other").await;
+        assert_eq!(head(&ctx, &file).await.0, StatusCode::NOT_FOUND);
+
+        let found = (StatusCode::OK, Some("10".to_string()));
+        store(&ctx, FIXED, b"primary v1").await;
+        assert_eq!(head(&ctx, &file).await, found);
+        assert_eq!(get(&ctx, &file).await.0, StatusCode::OK);
+        store(&ctx, FIXED, b"other").await;
+        assert_eq!(head(&ctx, &file).await, found);
+    }
+
+    #[tokio::test]
+    async fn a_repodata_file_with_no_listed_sha256_gives_the_live_answer() {
+        let body = format!(
+            r#"<repomd><data><checksum type="sha512">{}</checksum><location href="{FILELISTS}"/></data></repomd>"#,
+            "ab".repeat(64)
+        );
+        let body = body.as_bytes();
+        for file in [FILELISTS, "repodata/unlisted.xml.gz"] {
+            let up = MockServer::start().await;
+            serving(&up, file, b"live", 2).await;
+            let (ctx, _) = context(&up, |_| {});
+            keep(&ctx, body).await;
+
+            for asked in [&pinned(body, file), file] {
+                assert_eq!(get(&ctx, asked).await, (StatusCode::OK, b"live".to_vec()));
+            }
+            await_stored(&ctx, &format!("rpm/fedora/{file}")).await;
+            assert_eq!(
+                head(&ctx, &pinned(body, file)).await,
+                (StatusCode::OK, Some("4".to_string()))
+            );
+            assert_eq!(copies(&ctx).await, [""; 0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listed_file_of_an_unkept_pin_is_resolved_with_the_index_of_the_upstream() {
+        let up = MockServer::start().await;
+        let body = listing(&[(FIXED, b"primary v1")]);
+        serving(&up, &pinned(&body, REPOMD), &body, 1).await;
+        serving(&up, &pinned(&body, FIXED), b"primary v1", 1).await;
+        let (ctx, _) = context(&up, |_| {});
+
+        for _ in 0..2 {
+            assert_eq!(
+                get(&ctx, &pinned(&body, FIXED)).await,
+                (StatusCode::OK, b"primary v1".to_vec())
+            );
+        }
+        assert_eq!(kept(&ctx, &body).await, Some(body));
+    }
+
+    #[tokio::test]
+    async fn a_repodata_file_under_a_pin_nobody_holds_is_404_and_not_the_live_file() {
+        let up = MockServer::start().await;
+        serving(&up, FIXED, b"primary v2", 0).await;
+        let (ctx, _) = context(&up, |_| {});
+        store(&ctx, FIXED, b"primary v2").await;
+        let file = pinned(&listing(&[(FIXED, b"primary v1")]), FIXED);
+
+        assert_eq!(get(&ctx, &file).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(head(&ctx, &file).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn the_listed_sha256_is_the_checksum_of_the_data_element_of_the_file() {
+        let hex = digest(b"primary");
+        let upper = hex.to_uppercase();
+        let location = format!(r#"<location href="{FIXED}"/>"#);
+        let checksum = format!(r#"<checksum type="sha256">{hex}</checksum>"#);
+        let open = format!(r#"<open-checksum type="sha256">{HEX}</open-checksum>"#);
+        let other = format!(r#"<data><location href="{FILELISTS}"/></data>"#);
+        for data in [
+            format!("{checksum}{open}{location}"),
+            format!("{location}{open}{checksum}"),
+            format!("<rpm:checksum type='SHA256'>\n {upper}\n</rpm:checksum>{location}"),
+            format!(r#"<checksum type="sha">{HEX}</checksum>{checksum}{location}"#),
+        ] {
+            let index = format!("<repomd>{other}<data>{data}</data>{other}</repomd>");
+            let files = super::pinned_repodata(index.as_bytes()).unwrap();
+            let listed: Vec<_> = files
+                .iter()
+                .map(|(file, sha256)| (file.as_str(), sha256.as_ref().map(ToString::to_string)))
+                .collect();
+            assert_eq!(listed, [(FILELISTS, None), (FIXED, Some(hex.clone()))]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_index_with_a_sha256_no_file_can_have_is_502_and_asks_nothing() {
+        let up = asking_nothing().await;
+        let (ctx, _) = context(&up, |_| {});
+        let hex = digest(b"primary");
+        for body in [
+            listing(&[(FIXED, b"primary v1"), (FIXED, b"primary v2")]),
+            format!(r#"<repomd><data><checksum type="sha256">{}</checksum><location href="{FIXED}"/></data></repomd>"#, &hex[1..]).into_bytes(),
+            format!(r#"<repomd><data><checksum type="sha256"/><location href="{FIXED}"/></data></repomd>"#).into_bytes(),
+            format!(r#"<repomd><data><checksum type="sha256">{hex}</checksum><checksum type="sha256">{HEX}</checksum><location href="{FIXED}"/></data></repomd>"#).into_bytes(),
+        ] {
+            keep(&ctx, &body).await;
+            store(&ctx, FIXED, b"primary").await;
+            for file in [REPOMD, FIXED] {
+                assert_eq!(
+                    get(&ctx, &pinned(&body, file)).await.0,
+                    StatusCode::BAD_GATEWAY,
+                    "{file} {}",
+                    String::from_utf8_lossy(&body)
+                );
+            }
+        }
     }
 
     #[tokio::test]
