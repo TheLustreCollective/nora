@@ -511,8 +511,9 @@ store with no upstream request. A client that pins a repo state:
 
 - `200`: the kept bytes, unchanged, with `Cache-Control: max-age=31536000, immutable`. Each
   file this index names is stored; for a proxied repo, a missing one was fetched from the
-  upstream and stored first, and each file the index lists with a `sha256` checksum is stored
-  with these bytes.
+  upstream and stored first, and one that the index lists with a `sha256` checksum is stored
+  only with these bytes. A file already kept is not read here: its bytes are checked when the
+  file itself is read.
 - `404`: NORA kept no `repomd.xml` with this sha256 and, for a proxied repo, got none from the
   upstream (see below). For a hosted repo also: a file the index names is not stored.
 - `500`: the kept copy does not match its sha256.

@@ -1284,7 +1284,10 @@ async fn pinned_index(
     for (path, sha256, file) in files {
         match sha256 {
             Some(sha256) => {
-                listed_file(file, repo, entry, digest, path, sha256).await?;
+                let copy_key = repodata_copy_key(repo, path, sha256);
+                if state.storage.stat(&copy_key).await.is_none() {
+                    listed_file(file, repo, entry, digest, path, sha256).await?;
+                }
             }
             None if state.storage.stat(&file.key).await.is_none() => {
                 file.store(None).await?;
@@ -4314,6 +4317,26 @@ mod repodata_proxy_tests {
         }
         assert_eq!(get(&ctx, &pinned(&v1, REPOMD)).await, (StatusCode::OK, v1));
         assert_eq!(get(&ctx, FIXED).await, live);
+    }
+
+    #[tokio::test]
+    async fn a_second_read_of_a_pinned_index_reads_none_of_its_files() {
+        let hashed = format!("repodata/{}-filelists.xml.gz", digest(b"filelists"));
+        let body = listing(&[(FIXED, b"primary"), (&hashed, b"filelists")]);
+        let up = MockServer::start().await;
+        serving(&up, FIXED, b"primary", 1).await;
+        serving(&up, &hashed, b"filelists", 1).await;
+        let (ctx, counts) = context(&up, |_| {});
+        keep(&ctx, &body).await;
+        let file = pinned(&body, REPOMD);
+        assert_eq!(get(&ctx, &file).await, (StatusCode::OK, body.clone()));
+
+        counts.reset();
+        assert_eq!(get(&ctx, &file).await, (StatusCode::OK, body));
+        assert_eq!(
+            counts.snapshot(),
+            std::collections::BTreeMap::from([("get", 1), ("stat", 2)])
+        );
     }
 
     #[tokio::test]
