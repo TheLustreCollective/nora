@@ -1054,7 +1054,13 @@ pub enum FailedStep {
     },
     /// The index still names packages the run deleted: a client gets a 404 for them until a
     /// reindex or the next publish rebuilds it.
-    Rebuild { repo: String },
+    Rebuild {
+        repo: String,
+    },
+    RemoveRepository {
+        repo: String,
+        key: String,
+    },
 }
 
 impl std::fmt::Display for Failure {
@@ -1071,6 +1077,10 @@ impl std::fmt::Display for Failure {
             FailedStep::Rebuild { repo } => write!(
                 f,
                 "index rebuild of {registry}/{repo} (run -/reindex): {error}"
+            ),
+            FailedStep::RemoveRepository { repo, key } => write!(
+                f,
+                "removal of empty repository {registry}/{repo} at {key} (the next run removes the rest): {error}"
             ),
         }
     }
@@ -1492,6 +1502,7 @@ pub async fn run_retention(
     let empty =
         empty_repository::remove_empty(storage, publish_locks, run, &all_plans, &mut skipped).await;
     total_deleted_keys += empty.deleted_keys;
+    failures.extend(empty.failures);
     regen.retain(|(fmt, repo)| !empty.names.contains(&format!("{fmt}:{repo}")));
 
     // Rebuild + re-sign the indexes of every rpm/deb repo retention touched,
