@@ -27,6 +27,7 @@ use axum::{
 };
 use nora_registry::annotations::Annotations;
 use nora_registry::verified::verify_while_streaming;
+use tokio::io::AsyncSeekExt;
 use tokio::sync::watch;
 
 const COPY_SOURCE: &str = "x-nora-copy-source";
@@ -342,6 +343,44 @@ pub(crate) struct RawSpool {
     annotations: Annotations,
 }
 
+struct Rest {
+    start: u64,
+    length: u64,
+}
+
+enum Cut {
+    Whole,
+    Rest(Rest),
+    PastEnd { length: u64 },
+    OfStored,
+}
+
+impl RawSpool {
+    fn cut(&self, headers: &HeaderMap) -> Cut {
+        let Some(range) = headers.get(header::RANGE) else {
+            return Cut::Whole;
+        };
+        let same_file = headers.get(header::IF_RANGE).is_none_or(|v| {
+            self.validators
+                .strong_etag()
+                .is_some_and(|etag| etag.as_bytes() == v.as_bytes().trim_ascii())
+        });
+        if !same_file {
+            return Cut::Whole;
+        }
+        match (open_ended_start(range), self.content_length) {
+            (Some(start), Some(length)) if start < length => Cut::Rest(Rest { start, length }),
+            (Some(_), Some(length)) => Cut::PastEnd { length },
+            (None, _) | (_, None) => Cut::OfStored,
+        }
+    }
+}
+
+fn open_ended_start(range: &HeaderValue) -> Option<u64> {
+    let spec = range.to_str().ok()?.strip_prefix("bytes=")?.trim();
+    spec.strip_suffix('-')?.trim().parse().ok()
+}
+
 /// What a stored proxied file is held to.
 enum Held {
     /// `revalidate = false`: the sha-256 of the first download of its path.
@@ -478,25 +517,35 @@ async fn pull_through(
             RawAnswer::Refused(refusal) => return refusal.response(&path),
             RawAnswer::Fill(share) => share,
         };
-        if headers.contains_key(header::RANGE) {
-            if !fill_stored(share.status).await {
-                return match stored {
-                    true => stale(serve_stored(state, key, path, headers, Pull::CacheHit).await),
-                    false => StatusCode::BAD_GATEWAY.into_response(),
+        let rest = match share.cut(headers) {
+            Cut::Whole => None,
+            Cut::Rest(rest) => Some(rest),
+            Cut::PastEnd { length } => return past_end(length),
+            Cut::OfStored => {
+                if !fill_stored(share.status).await {
+                    return match stored {
+                        true => {
+                            stale(serve_stored(state, key, path, headers, Pull::CacheHit).await)
+                        }
+                        false => StatusCode::BAD_GATEWAY.into_response(),
+                    };
+                }
+                return match state.storage.get_reader(key).await {
+                    Ok(stored) => serve(state, key, path, headers, stored, Pull::ProxyFetch).await,
+                    Err(e) => {
+                        tracing::error!(error = %e, key = %key, "Failed to read fetched raw artifact");
+                        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                    }
                 };
             }
-            return match state.storage.get_reader(key).await {
-                Ok(stored) => serve(state, key, path, headers, stored, Pull::ProxyFetch).await,
-                Err(e) => {
-                    tracing::error!(error = %e, key = %key, "Failed to read fetched raw artifact");
-                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                }
-            };
-        }
+        };
         match follower {
             Some(follower) => {
-                Pull::ProxyFetch.record(state, path);
-                return spool_response(state, key, follower, share);
+                match rest {
+                    Some(_) => state.metrics.record_download("raw"),
+                    None => Pull::ProxyFetch.record(state, path),
+                }
+                return spool_response(state, key, follower, share, rest).await;
             }
             None => match state.storage.get_reader(key).await {
                 Ok(stored) => {
@@ -939,23 +988,31 @@ async fn fill_stored(mut status: watch::Receiver<SpoolStatus>) -> bool {
     whole
 }
 
-fn spool_response(
+fn past_end(length: u64) -> Response {
+    (
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        [
+            (header::CONTENT_RANGE, format!("bytes */{length}")),
+            (header::ACCEPT_RANGES, "bytes".to_string()),
+        ],
+    )
+        .into_response()
+}
+
+async fn spool_response(
     state: &AppState,
     key: &str,
-    follower: tokio::fs::File,
+    mut follower: tokio::fs::File,
     share: RawSpool,
+    rest: Option<Rest>,
 ) -> Response {
     let stall = std::time::Duration::from_secs(state.config.raw.proxy_timeout + 30);
     let mut builder = axum::http::Response::builder()
-        .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, guess_content_type(key))
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CACHE_CONTROL, &state.config.raw.cache_control);
     for (name, value) in download_safety_headers() {
         builder = builder.header(name, value);
-    }
-    if let Some(len) = share.content_length {
-        builder = builder.header(header::CONTENT_LENGTH, len);
     }
     for (name, value) in share.validators.response_headers() {
         builder = builder.header(name, value);
@@ -963,9 +1020,32 @@ fn spool_response(
     for (name, value) in share.annotations.response_headers() {
         builder = builder.header(name, value);
     }
+    let start = match rest {
+        Some(Rest { start, length }) => {
+            if let Err(e) = follower.seek(std::io::SeekFrom::Start(start)).await {
+                tracing::error!(error = %e, key = %key, "Failed to seek in raw upstream spool file");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            let last = length - 1;
+            builder = builder
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_LENGTH, length - start)
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{last}/{length}"),
+                );
+            start
+        }
+        None => {
+            if let Some(len) = share.content_length {
+                builder = builder.header(header::CONTENT_LENGTH, len);
+            }
+            0
+        }
+    };
     builder
         .body(nora_registry::verified::open_world_stream_body(
-            spool_follower(follower, share.status, 0, stall),
+            spool_follower(follower, share.status, start, stall),
         ))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
@@ -4103,6 +4183,7 @@ mod proxy_tests {
                         }));
                     Response::builder()
                         .header(header::CONTENT_LENGTH, first.len() + rest.len())
+                        .header(header::ETAG, "\"g1\"")
                         .body(Body::from_stream(body))
                         .unwrap()
                 }
@@ -4125,7 +4206,7 @@ mod proxy_tests {
 
         let resp = send(&ctx.app, Method::GET, "/raw/up/stream.bin", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
-        assert!(resp.headers().get("etag").is_none());
+        assert_eq!(resp.headers()["etag"], "\"g1\"");
         assert_eq!(resp.headers()["content-length"], "23");
         let mut body = resp.into_body().into_data_stream();
         let head = tokio::time::timeout(std::time::Duration::from_secs(5), body.next())
@@ -4141,6 +4222,64 @@ mod proxy_tests {
             whole.extend_from_slice(&frame.unwrap());
         }
         assert_eq!(whole, b"first part and the rest");
+    }
+
+    async fn ranged(ctx: &TestContext, headers: Vec<(&str, &str)>) -> Response<Body> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            send_with_headers(&ctx.app, Method::GET, "/raw/up/cold.bin", headers, ""),
+        )
+        .await
+        .expect("an answer before the upstream sent the rest")
+    }
+
+    #[tokio::test]
+    async fn an_open_ended_range_is_cut_from_the_running_fill() {
+        let (upstream, gate, asked) = gated_upstream(b"0123456789", b"abcdefghij").await;
+        let ctx = proxied(&upstream, |cfg| cfg.server.proxy_coalesce = true);
+
+        let leader = ranged(&ctx, vec![("range", "bytes=4-")]).await;
+        let same = ranged(&ctx, vec![("range", "bytes=6-"), ("if-range", "\"g1\"")]).await;
+        let ahead = ranged(&ctx, vec![("range", "bytes=19-")]).await;
+        let changed = ranged(&ctx, vec![("range", "bytes=6-"), ("if-range", "\"g0\"")]).await;
+        let past = ranged(&ctx, vec![("range", "bytes=20-")]).await;
+
+        assert_eq!(past.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(past.headers()["content-range"], "bytes */20");
+        for (resp, start) in [(&leader, 4), (&same, 6), (&ahead, 19)] {
+            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(
+                resp.headers()["content-range"].to_str().unwrap(),
+                format!("bytes {start}-19/20")
+            );
+            assert_eq!(
+                resp.headers()["content-length"].to_str().unwrap(),
+                (20 - start).to_string()
+            );
+            assert_eq!(resp.headers()["etag"], "\"g1\"");
+            assert_eq!(resp.headers()["content-disposition"], "attachment");
+        }
+        assert_eq!(changed.status(), StatusCode::OK);
+        assert_eq!(changed.headers()["content-length"], "20");
+
+        let mut leader = leader.into_body().into_data_stream();
+        let early = tokio::time::timeout(std::time::Duration::from_secs(5), leader.next())
+            .await
+            .expect("bytes before the upstream sent the rest")
+            .unwrap()
+            .unwrap();
+        assert!(!early.is_empty() && b"456789".starts_with(&early));
+        gate.send_replace(true);
+        let mut whole = early.to_vec();
+        while let Some(frame) = leader.next().await {
+            whole.extend_from_slice(&frame.unwrap());
+        }
+        assert_eq!(whole, b"456789abcdefghij");
+        assert_eq!(&body_bytes(same).await[..], b"6789abcdefghij");
+        assert_eq!(&body_bytes(ahead).await[..], b"j");
+        assert_eq!(&body_bytes(changed).await[..], b"0123456789abcdefghij");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(temp_files_after_fills(&ctx).await, 0);
     }
 
     #[tokio::test]
