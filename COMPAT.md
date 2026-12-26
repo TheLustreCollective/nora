@@ -615,8 +615,8 @@ curl -f -u user:pass -X POST -H 'X-Nora-Copy-Source: staging' -H 'X-Nora-Transac
 - When the server stopped during a commit of the source, the copy completes that commit and rebuilds
   the index of the source first.
 - A package that the metadata of the source names, but that is missing or has other bytes, makes the
-  call `409`, for example after a change by hand in the storage. `release` is not changed. The
-  transaction stays open, and a repeated call reads the source again.
+  call `409` with the code `source_changed`, for example after a change by hand in the storage.
+  `release` is not changed. The transaction stays open, and a repeated call reads the source again.
 - A source with no packages is `404`, and a source that is the target is `400`. An id that is
   expired, or that a commit of uploads used, is `410`. A source or a target in `[rpm.proxies]` or
   `[deb.proxies]` is `409`.
@@ -624,6 +624,28 @@ curl -f -u user:pass -X POST -H 'X-Nora-Copy-Source: staging' -H 'X-Nora-Transac
   caller that can write can name each source.
 - Retention counts the age of a copied package from the copy. A package that `release` had already
   keeps its age, and the copy does not change the dates of the source records.
+
+Codes of the refusals. When a transaction call, a copy call or an upload with `X-Nora-Transaction`
+is refused with one of these codes, the body is JSON, for example
+`{"error": "expired", "message": "Transaction is expired"}`. The code is stable; the message is for
+people. Repeat a copy call on `source_changed` only:
+
+| Status | `error` | Meaning |
+|--------|---------|---------|
+| 404 | `not_open` | The id is not open: an upload or a commit needs an open transaction |
+| 404 | `no_such_repository` | The source of the copy has no packages |
+| 409 | `source_changed` | The source changed during the copy. Repeat the call |
+| 409 | `published_with_other_bytes` | The target of the copy has a package at the same path with other bytes |
+| 409 | `package_published` | The path of the upload is already published |
+| 409 | `open_for_uploads` | A copy with an id that is open for uploads |
+| 409 | `open_for_copy` | An open, an upload or a commit with an id that is open for a copy |
+| 409 | `copy_of_another_source` | The id is of a copy of another source |
+| 409 | `proxied` | A transaction or copy call that names a repo in `[rpm.proxies]` or `[deb.proxies]` |
+| 409 | `committed` | A `DELETE` of a committed transaction |
+| 410 | `committed` | An upload or a copy with an id that a commit of uploads used, or an upload with the id of a completed copy |
+| 410 | `expired` | The id is expired |
+
+An upload to a proxied repo is `409` with a plain-text body, with the header and without it.
 
 Removal of an empty repo. Retention deletes packages and rebuilds the index, so a repo whose last
 package is gone stays as an empty one. A rule with `remove_empty = true` removes it:

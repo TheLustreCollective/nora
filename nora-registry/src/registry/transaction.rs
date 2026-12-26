@@ -23,7 +23,7 @@ use crate::{
         Config,
     },
     datetime::now_unix,
-    registry::{keys_as_read, proxied_repo_conflict, read_json_sidecars, SIDECAR_READ_CONCURRENCY},
+    registry::{keys_as_read, read_json_sidecars, SIDECAR_READ_CONCURRENCY},
     registry_type::RegistryType,
     signing::RepoSigner,
     storage::{FileMeta, Storage, StorageError},
@@ -128,7 +128,7 @@ impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
         match self {
             Self::Disabled => StatusCode::NOT_FOUND.into_response(),
-            Self::Proxied => proxied_repo_conflict(),
+            Self::Proxied => CodedRefusal::Proxied.into_response(),
             Self::InvalidId => (StatusCode::BAD_REQUEST, "Invalid transaction id").into_response(),
             Self::InvalidRepository => {
                 (StatusCode::BAD_REQUEST, "Invalid repository name").into_response()
@@ -143,12 +143,100 @@ impl IntoResponse for Refusal {
     }
 }
 
-enum CopyFailure {
+enum CodedRefusal {
+    NotOpen,
+    NoSuchRepository,
     SourceChanged,
+    PublishedWithOtherBytes,
+    PackagePublished,
+    OpenForUploads,
+    OpenForCopy,
+    CopyOfAnotherSource,
+    Proxied,
+    AbortOfCommitted,
+    Committed,
+    Expired,
+}
+
+impl CodedRefusal {
+    fn parts(self) -> (StatusCode, &'static str, &'static str) {
+        match self {
+            Self::NotOpen => (StatusCode::NOT_FOUND, "not_open", "Transaction is not open"),
+            Self::NoSuchRepository => (
+                StatusCode::NOT_FOUND,
+                "no_such_repository",
+                "No such repository",
+            ),
+            Self::SourceChanged => (
+                StatusCode::CONFLICT,
+                "source_changed",
+                "The source repository changed during the copy. Repeat the call to read it again",
+            ),
+            Self::PublishedWithOtherBytes => (
+                StatusCode::CONFLICT,
+                "published_with_other_bytes",
+                "A package is already published with other bytes",
+            ),
+            Self::PackagePublished => (
+                StatusCode::CONFLICT,
+                "package_published",
+                "Package is already published",
+            ),
+            Self::OpenForUploads => (
+                StatusCode::CONFLICT,
+                "open_for_uploads",
+                "Transaction is open for uploads",
+            ),
+            Self::OpenForCopy => (
+                StatusCode::CONFLICT,
+                "open_for_copy",
+                "Transaction is open for a copy of a repository",
+            ),
+            Self::CopyOfAnotherSource => (
+                StatusCode::CONFLICT,
+                "copy_of_another_source",
+                "Transaction is a copy of another repository",
+            ),
+            Self::Proxied => (
+                StatusCode::CONFLICT,
+                "proxied",
+                "Repository is a pull-through proxy (read-only)",
+            ),
+            Self::AbortOfCommitted => (
+                StatusCode::CONFLICT,
+                "committed",
+                "Transaction is committed",
+            ),
+            Self::Committed => (StatusCode::GONE, "committed", "Transaction is committed"),
+            Self::Expired => (StatusCode::GONE, "expired", "Transaction is expired"),
+        }
+    }
+}
+
+impl IntoResponse for CodedRefusal {
+    fn into_response(self) -> Response {
+        let (status, error, message) = self.parts();
+
+        (
+            status,
+            Json(serde_json::json!({ "error": error, "message": message })),
+        )
+            .into_response()
+    }
+}
+
+enum Failure {
+    Refused(CodedRefusal),
     Storage(String),
 }
 
-impl From<String> for CopyFailure {
+impl From<CodedRefusal> for Failure {
+    fn from(refusal: CodedRefusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+impl From<String> for Failure {
     fn from(error: String) -> Self {
         Self::Storage(error)
     }
@@ -294,7 +382,7 @@ async fn live_keys<R: HostedRegistry>(
 async fn source_records<R: HostedRegistry>(
     storage: &Storage,
     source: &str,
-) -> Result<Vec<R::Record>, CopyFailure> {
+) -> Result<Vec<R::Record>, Failure> {
     let prefix = R::sidecar_prefix(source);
 
     let keys = keys_as_read(storage, &prefix)
@@ -305,9 +393,9 @@ async fn source_records<R: HostedRegistry>(
         .map(|key| async move {
             match storage.get(&key).await {
                 Ok(data) => serde_json::from_slice(&data)
-                    .map_err(|e| CopyFailure::Storage(format!("parse {key}: {e}"))),
-                Err(StorageError::NotFound) => Err(CopyFailure::SourceChanged),
-                Err(e) => Err(CopyFailure::Storage(format!("read {key}: {e}"))),
+                    .map_err(|e| Failure::Storage(format!("parse {key}: {e}"))),
+                Err(StorageError::NotFound) => Err(CodedRefusal::SourceChanged.into()),
+                Err(e) => Err(Failure::Storage(format!("read {key}: {e}"))),
             }
         })
         .buffer_unordered(SIDECAR_READ_CONCURRENCY)
@@ -363,8 +451,8 @@ impl<'a> Transaction<'a> {
         put(self.storage, &self.marker_key(state.name()), &json).await
     }
 
-    async fn open(&self) -> Result<Response, String> {
-        Ok(match self.state().await? {
+    async fn open(&self) -> Result<Response, Failure> {
+        match self.state().await? {
             None
             | Some(TransactionState::Open {
                 purpose: Purpose::Uploads,
@@ -374,41 +462,41 @@ impl<'a> Transaction<'a> {
                 })
                 .await?;
 
-                StatusCode::OK.into_response()
+                Ok(StatusCode::OK.into_response())
             }
             Some(TransactionState::Open {
                 purpose: Purpose::CopyOf(_),
-            }) => open_for_a_copy(),
+            }) => Err(CodedRefusal::OpenForCopy.into()),
             Some(TransactionState::Committed { .. } | TransactionState::Published { .. }) => {
-                StatusCode::OK.into_response()
+                Ok(StatusCode::OK.into_response())
             }
-            Some(TransactionState::Expired { .. }) => expired(),
-        })
+            Some(TransactionState::Expired { .. }) => Err(CodedRefusal::Expired.into()),
+        }
     }
 
     async fn stage<R: HostedRegistry>(
         &self,
         repo: &str,
         package: &StagedPackage<'_>,
-    ) -> Result<Response, String> {
+    ) -> Result<Response, Failure> {
         match self.state().await? {
-            None => return Ok(not_open()),
+            None => return Err(CodedRefusal::NotOpen.into()),
             Some(TransactionState::Open {
                 purpose: Purpose::Uploads,
             }) => {}
             Some(TransactionState::Open {
                 purpose: Purpose::CopyOf(_),
-            }) => return Ok(open_for_a_copy()),
+            }) => return Err(CodedRefusal::OpenForCopy.into()),
             Some(TransactionState::Committed { .. } | TransactionState::Published { .. }) => {
-                return Ok(committed());
+                return Err(CodedRefusal::Committed.into());
             }
-            Some(TransactionState::Expired { .. }) => return Ok(expired()),
+            Some(TransactionState::Expired { .. }) => return Err(CodedRefusal::Expired.into()),
         }
 
         let live = R::package_key(repo, package.path);
 
         if self.storage.stat(&live).await.is_some() {
-            return Ok((StatusCode::CONFLICT, "Package is already published").into_response());
+            return Err(CodedRefusal::PackagePublished.into());
         }
 
         self.put_sidecar_then_package(package).await?;
@@ -447,10 +535,10 @@ impl<'a> Transaction<'a> {
         state: &AppState,
         repo: &str,
         audit: AuditEntry,
-    ) -> Result<Response, String> {
+    ) -> Result<Response, Failure> {
         match self.state().await? {
-            None => Ok(not_open()),
-            Some(TransactionState::Expired { .. }) => Ok(expired()),
+            None => Err(CodedRefusal::NotOpen.into()),
+            Some(TransactionState::Expired { .. }) => Err(CodedRefusal::Expired.into()),
             Some(TransactionState::Published { outcome, .. }) => Ok(outcome.into_response()),
             Some(TransactionState::Committed { outcome, .. }) => {
                 self.publish::<R>(state, repo, &outcome).await?;
@@ -459,7 +547,7 @@ impl<'a> Transaction<'a> {
             }
             Some(TransactionState::Open {
                 purpose: Purpose::CopyOf(_),
-            }) => Ok(open_for_a_copy()),
+            }) => Err(CodedRefusal::OpenForCopy.into()),
             Some(TransactionState::Open {
                 purpose: Purpose::Uploads,
             }) => {
@@ -468,7 +556,7 @@ impl<'a> Transaction<'a> {
                     copied: None,
                 };
 
-                self.commit_open::<R>(state, repo, outcome, audit).await
+                Ok(self.commit_open::<R>(state, repo, outcome, audit).await?)
             }
         }
     }
@@ -506,7 +594,7 @@ impl<'a> Transaction<'a> {
         repo: &str,
         source: &str,
         audit: AuditEntry,
-    ) -> Result<Response, CopyFailure> {
+    ) -> Result<Response, Failure> {
         match self.state().await? {
             None => {}
             Some(TransactionState::Open {
@@ -514,21 +602,21 @@ impl<'a> Transaction<'a> {
             }) if open == source => {}
             Some(TransactionState::Open {
                 purpose: Purpose::CopyOf(_),
-            }) => return Ok(copy_of_another_source()),
+            }) => return Err(CodedRefusal::CopyOfAnotherSource.into()),
             Some(TransactionState::Open {
                 purpose: Purpose::Uploads,
-            }) => {
-                return Ok((StatusCode::CONFLICT, "Transaction is open for uploads").into_response())
-            }
-            Some(TransactionState::Expired { .. }) => return Ok(expired()),
+            }) => return Err(CodedRefusal::OpenForUploads.into()),
+            Some(TransactionState::Expired { .. }) => return Err(CodedRefusal::Expired.into()),
             Some(
                 TransactionState::Committed { outcome, .. }
                 | TransactionState::Published { outcome, .. },
             ) => {
                 return match outcome.copied {
-                    None => Ok(committed()),
-                    Some(copied) if copied.source != source => Ok(copy_of_another_source()),
-                    Some(_) => Ok(self.commit::<R>(state, repo, audit).await?),
+                    None => Err(CodedRefusal::Committed.into()),
+                    Some(copied) if copied.source != source => {
+                        Err(CodedRefusal::CopyOfAnotherSource.into())
+                    }
+                    Some(_) => self.commit::<R>(state, repo, audit).await,
                 };
             }
         }
@@ -542,7 +630,7 @@ impl<'a> Transaction<'a> {
         let records = source_records::<R>(self.storage, source).await?;
 
         if records.is_empty() {
-            return Ok((StatusCode::NOT_FOUND, "No such repository").into_response());
+            return Err(CodedRefusal::NoSuchRepository.into());
         }
 
         complete_committed::<R>(self.storage, repo).await?;
@@ -567,11 +655,7 @@ impl<'a> Transaction<'a> {
         {
             self.abort().await?;
 
-            return Ok((
-                StatusCode::CONFLICT,
-                "A package is already published with other bytes",
-            )
-                .into_response());
+            return Err(CodedRefusal::PublishedWithOtherBytes.into());
         }
 
         self.mark(TransactionState::Open {
@@ -622,7 +706,7 @@ impl<'a> Transaction<'a> {
         source: &str,
         record: R::Record,
         now: u64,
-    ) -> Result<(), CopyFailure> {
+    ) -> Result<(), Failure> {
         let path = record.path().to_string();
 
         let sha256 = record.sha256().to_string();
@@ -644,12 +728,12 @@ impl<'a> Transaction<'a> {
 
         match self.storage.copy(&package, &staged, None).await {
             Ok(()) => {}
-            Err(StorageError::NotFound) => return Err(CopyFailure::SourceChanged),
+            Err(StorageError::NotFound) => return Err(CodedRefusal::SourceChanged.into()),
             Err(e) => return Err(format!("copy {package} to {staged}: {e}").into()),
         }
 
         match self.storage.pin(&staged).await {
-            Some(copied) if copied != sha256 => Err(CopyFailure::SourceChanged),
+            Some(copied) if copied != sha256 => Err(CodedRefusal::SourceChanged.into()),
             Some(_) | None => Ok(()),
         }
     }
@@ -771,11 +855,11 @@ impl<'a> Transaction<'a> {
         Some(i64::try_from(opened.modified).ok()? + OPEN_SECS)
     }
 
-    async fn abort(&self) -> Result<Response, String> {
+    async fn abort(&self) -> Result<Response, Failure> {
         match self.state().await? {
             None => {}
             Some(TransactionState::Committed { .. } | TransactionState::Published { .. }) => {
-                return Ok((StatusCode::CONFLICT, "Transaction is committed").into_response());
+                return Err(CodedRefusal::AbortOfCommitted.into());
             }
             Some(TransactionState::Open { .. }) => {
                 self.expire(now_unix()).await?;
@@ -811,42 +895,6 @@ impl<'a> Transaction<'a> {
             Some(TransactionState::Published { .. }) | None => Ok(()),
         }
     }
-}
-
-fn not_open() -> Response {
-    (StatusCode::NOT_FOUND, "Transaction is not open").into_response()
-}
-
-fn committed() -> Response {
-    (StatusCode::GONE, "Transaction is committed").into_response()
-}
-
-fn open_for_a_copy() -> Response {
-    (
-        StatusCode::CONFLICT,
-        "Transaction is open for a copy of a repository",
-    )
-        .into_response()
-}
-
-fn copy_of_another_source() -> Response {
-    (
-        StatusCode::CONFLICT,
-        "Transaction is a copy of another repository",
-    )
-        .into_response()
-}
-
-fn source_changed() -> Response {
-    (
-        StatusCode::CONFLICT,
-        "The source repository changed during the copy. Repeat the call to read it again",
-    )
-        .into_response()
-}
-
-fn expired() -> Response {
-    (StatusCode::GONE, "Transaction is expired").into_response()
 }
 
 async fn stopped_commits<'a, R: HostedRegistry>(
@@ -939,12 +987,16 @@ pub(super) async fn stage<R: HostedRegistry>(
     response
 }
 
-fn answer<R: HostedRegistry>(repo: &str, result: Result<Response, String>) -> Response {
-    result.unwrap_or_else(|error| {
-        tracing::error!(registry = R::REGISTRY.as_str(), repo = %repo, error = %error, "package transaction failed");
+fn answer<R: HostedRegistry>(repo: &str, result: Result<Response, Failure>) -> Response {
+    match result {
+        Ok(response) => response,
+        Err(Failure::Refused(refusal)) => refusal.into_response(),
+        Err(Failure::Storage(error)) => {
+            tracing::error!(registry = R::REGISTRY.as_str(), repo = %repo, error = %error, "package transaction failed");
 
-        StatusCode::INTERNAL_SERVER_ERROR.into_response()
-    })
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 fn legal_repository<R: HostedRegistry>(repo: &str) -> bool {
@@ -1058,11 +1110,7 @@ async fn copy_repository<R: HostedRegistry>(
         .copy_repository::<R>(&state, &repo, source, audit)
         .await;
 
-    Ok(match copied {
-        Err(CopyFailure::SourceChanged) => source_changed(),
-        Err(CopyFailure::Storage(error)) => answer::<R>(&repo, Err(error)),
-        Ok(response) => response,
-    })
+    Ok(answer::<R>(&repo, copied))
 }
 
 fn copy_source<'a, R: HostedRegistry>(

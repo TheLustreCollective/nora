@@ -11,7 +11,7 @@ use std::{
 use axum::{
     body::Bytes,
     extract::{Path, State},
-    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
+    http::{header::CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     Extension,
 };
@@ -21,8 +21,8 @@ use tokio::{
 };
 
 use super::{
-    abort, commit, copy_repository, maintain, now_unix, open, Copied, HostedRegistry, Outcome,
-    Purpose, TransactionId, TransactionState, COPY_SOURCE, HEADER, OPEN_SECS, PREFIX,
+    abort, commit, copy_repository, maintain, now_unix, open, CodedRefusal, Copied, HostedRegistry,
+    Outcome, Purpose, TransactionId, TransactionState, COPY_SOURCE, HEADER, OPEN_SECS, PREFIX,
     REMEMBERED_SECS,
 };
 use crate::{
@@ -204,6 +204,10 @@ impl Repo {
     }
 
     async fn stage_body(&self, id: &str, name: &str, body: &[u8]) -> StatusCode {
+        self.stage_call(id, name, body).await.status()
+    }
+
+    async fn stage_call(&self, id: &str, name: &str, body: &[u8]) -> Response {
         send_with_headers(
             &self.ctx.app,
             Method::PUT,
@@ -212,7 +216,6 @@ impl Repo {
             body.to_vec(),
         )
         .await
-        .status()
     }
 
     async fn staged(&self, id: &str, names: &[&str]) {
@@ -281,15 +284,19 @@ impl Repo {
         source
     }
 
-    async fn copy(&self, headers: Vec<(&str, &str)>) -> (StatusCode, String) {
-        let response = send_with_headers(
+    async fn copy_call(&self, headers: Vec<(&str, &str)>) -> Response {
+        send_with_headers(
             &self.ctx.app,
             Method::POST,
             &self.uri("-/copy"),
             headers,
             "",
         )
-        .await;
+        .await
+    }
+
+    async fn copy(&self, headers: Vec<(&str, &str)>) -> (StatusCode, String) {
+        let response = self.copy_call(headers).await;
 
         let status = response.status();
 
@@ -523,6 +530,26 @@ fn copied(packages: usize, present: usize) -> (StatusCode, String) {
     )
 }
 
+fn refused(status: StatusCode, error: &str) -> (StatusCode, String) {
+    (status, error.to_string())
+}
+
+fn coded((status, body): (StatusCode, String)) -> (StatusCode, String) {
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+
+    refused(status, body["error"].as_str().unwrap())
+}
+
+async fn coded_json(response: Response) -> (StatusCode, String) {
+    assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+
+    let status = response.status();
+
+    let body = body_bytes(response).await;
+
+    coded((status, String::from_utf8(body.to_vec()).unwrap()))
+}
+
 async fn out_of_scope<R: HostedRegistry>(state: &AppState) -> [StatusCode; 4] {
     let state = || State(state.clone());
 
@@ -669,6 +696,9 @@ on_each_registry! {
     a_copy_with_a_bad_source_or_a_bad_id_is_400,
     a_copy_from_or_to_a_proxied_repository_is_409,
     the_start_check_of_a_pattern_counts_a_stopped_copy,
+    a_copy_of_a_changed_source_is_refused_as_json,
+    a_copy_onto_other_bytes_is_refused_as_json,
+    each_transaction_call_is_refused_as_json,
     a_copy_with_an_expired_id_is_410,
     a_copy_with_an_id_that_uploads_committed_is_410,
     a_copy_with_the_id_of_a_copy_of_another_source_is_409_and_changes_nothing,
@@ -796,7 +826,10 @@ async fn a_second_commit_answers_the_same(kind: Kind) {
 async fn a_commit_of_an_id_that_is_not_open_is_404(kind: Kind) {
     let repo = Repo::new(kind);
 
-    assert_eq!(repo.commit(ID).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        coded(repo.commit(ID).await),
+        refused(StatusCode::NOT_FOUND, "not_open")
+    );
 }
 
 async fn a_commit_with_no_package_answers_zero(kind: Kind) {
@@ -1535,15 +1568,19 @@ async fn a_copy_onto_other_bytes_is_409_and_changes_nothing(kind: Kind) {
 
     let before = repo.stored().await;
 
-    let (status, _) = repo.copy_from("staging").await;
+    let answer = coded(repo.copy_from("staging").await);
 
     assert_eq!(
         (
-            status,
+            answer,
             repo.stored().await == before,
             repo.internal().await.len()
         ),
-        (StatusCode::CONFLICT, true, 0)
+        (
+            refused(StatusCode::CONFLICT, "published_with_other_bytes"),
+            true,
+            0
+        )
     );
 }
 
@@ -1563,7 +1600,10 @@ async fn a_copy_onto_a_package_with_no_sidecar_is_409(kind: Kind) {
         .await
         .unwrap();
 
-    assert_eq!(repo.copy_from("staging").await.0, StatusCode::CONFLICT);
+    assert_eq!(
+        coded(repo.copy_from("staging").await),
+        refused(StatusCode::CONFLICT, "published_with_other_bytes")
+    );
 }
 
 async fn a_copy_onto_other_bytes_of_a_stopped_commit_is_409(kind: Kind) {
@@ -1578,7 +1618,10 @@ async fn a_copy_onto_other_bytes_of_a_stopped_commit_is_409(kind: Kind) {
 
     repo.source(&["a"]).await;
 
-    assert_eq!(repo.copy_from("staging").await.0, StatusCode::CONFLICT);
+    assert_eq!(
+        coded(repo.copy_from("staging").await),
+        refused(StatusCode::CONFLICT, "published_with_other_bytes")
+    );
 }
 
 async fn a_copy_does_not_change_the_source(kind: Kind) {
@@ -1803,11 +1846,11 @@ async fn a_copy_of_a_package_that_left_the_source_changes_nothing(kind: Kind) {
         .await
         .unwrap();
 
-    let (status, _) = repo.copy_from("staging").await;
+    let answer = coded(repo.copy_from("staging").await);
 
     assert_eq!(
-        (status, repo.stored().await),
-        (StatusCode::CONFLICT, Vec::new())
+        (answer, repo.stored().await),
+        (refused(StatusCode::CONFLICT, "source_changed"), Vec::new())
     );
 }
 
@@ -1824,11 +1867,11 @@ async fn a_copy_of_a_package_that_changes_in_the_source_changes_nothing(kind: Ki
         .await
         .unwrap();
 
-    let (status, _) = repo.copy_from("staging").await;
+    let answer = coded(repo.copy_from("staging").await);
 
     assert_eq!(
-        (status, repo.stored().await),
-        (StatusCode::CONFLICT, Vec::new())
+        (answer, repo.stored().await),
+        (refused(StatusCode::CONFLICT, "source_changed"), Vec::new())
     );
 }
 
@@ -1847,7 +1890,7 @@ async fn a_repeated_copy_reads_a_changed_source_again(kind: Kind) {
         .await
         .unwrap();
 
-    let (first, _) = repo.copy_from("staging").await;
+    let first = coded(repo.copy_from("staging").await);
 
     source.upload_body("a", &changed).await;
 
@@ -1861,7 +1904,7 @@ async fn a_repeated_copy_reads_a_changed_source_again(kind: Kind) {
             body_bytes(repo.get("a").await).await == changed
         ),
         (
-            StatusCode::CONFLICT,
+            refused(StatusCode::CONFLICT, "source_changed"),
             copied(2, 0),
             kind.paths(&["a", "b"]),
             true
@@ -1907,11 +1950,11 @@ async fn a_copy_with_an_id_that_is_open_for_uploads_is_409_and_changes_nothing(k
 
     let before = repo.stored_and_staged().await;
 
-    let (status, _) = repo.copy_from("staging").await;
+    let answer = coded(repo.copy_from("staging").await);
 
     assert_eq!(
-        (status, repo.stored_and_staged().await == before),
-        (StatusCode::CONFLICT, true)
+        (answer, repo.stored_and_staged().await == before),
+        (refused(StatusCode::CONFLICT, "open_for_uploads"), true)
     );
 }
 
@@ -1924,11 +1967,14 @@ async fn a_copy_with_an_id_that_is_open_for_another_source_is_409_and_changes_no
 
     let before = repo.stored_and_staged().await;
 
-    let (status, _) = repo.copy_from("nightly").await;
+    let answer = coded(repo.copy_from("nightly").await);
 
     assert_eq!(
-        (status, repo.stored_and_staged().await == before),
-        (StatusCode::CONFLICT, true)
+        (answer, repo.stored_and_staged().await == before),
+        (
+            refused(StatusCode::CONFLICT, "copy_of_another_source"),
+            true
+        )
     );
 }
 
@@ -1971,11 +2017,15 @@ async fn a_copy_of_an_unknown_or_an_empty_source_is_404_and_makes_no_state(kind:
 
     assert_eq!(
         (
-            repo.copy_from("staging").await.0,
-            repo.copy_from("unknown").await.0,
+            coded(repo.copy_from("staging").await),
+            coded(repo.copy_from("unknown").await),
             repo.internal().await.len()
         ),
-        (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND, 0)
+        (
+            refused(StatusCode::NOT_FOUND, "no_such_repository"),
+            refused(StatusCode::NOT_FOUND, "no_such_repository"),
+            0
+        )
     );
 }
 
@@ -2007,10 +2057,90 @@ async fn a_copy_from_or_to_a_proxied_repository_is_409(kind: Kind) {
         let repo = proxying(kind, name);
 
         assert_eq!(
-            repo.copy_from("staging").await.0,
-            StatusCode::CONFLICT,
+            coded(repo.copy_from("staging").await),
+            refused(StatusCode::CONFLICT, "proxied"),
             "{name}"
         );
+    }
+}
+
+async fn a_copy_of_a_changed_source_is_refused_as_json(kind: Kind) {
+    let repo = Repo::new(kind);
+
+    let source = repo.source(&["a"]).await;
+
+    source
+        .ctx
+        .state
+        .storage
+        .delete(&source.live_key(&kind.path("a")))
+        .await
+        .unwrap();
+
+    let headers = vec![(COPY_SOURCE, "staging"), (HEADER, ID)];
+
+    assert_eq!(
+        coded_json(repo.copy_call(headers).await).await,
+        refused(StatusCode::CONFLICT, "source_changed")
+    );
+}
+
+async fn a_copy_onto_other_bytes_is_refused_as_json(kind: Kind) {
+    let repo = Repo::new(kind);
+
+    repo.upload_body("a", &kind.body("a", "2.0")).await;
+
+    repo.source(&["a"]).await;
+
+    let headers = vec![(COPY_SOURCE, "staging"), (HEADER, ID)];
+
+    assert_eq!(
+        coded_json(repo.copy_call(headers).await).await,
+        refused(StatusCode::CONFLICT, "published_with_other_bytes")
+    );
+}
+
+async fn each_transaction_call_is_refused_as_json(kind: Kind) {
+    let repo = Repo::new(kind);
+
+    let transaction = format!("-/transactions/{ID}");
+
+    let body = kind.body("a", "1.0");
+
+    let not_open = repo.stage_call(ID, "a", &body).await;
+
+    repo.upload("a").await;
+
+    repo.open(ID).await;
+
+    let published = repo.stage_call(ID, "a", &body).await;
+
+    repo.commit(ID).await;
+
+    let committed = repo.stage_call(ID, "a", &body).await;
+
+    let aborted = repo.call(Method::DELETE, &transaction).await;
+
+    repo.mark(ID, TransactionState::Expired { at: now_unix() })
+        .await;
+
+    let expired = repo.call(Method::POST, &transaction).await;
+
+    let proxied = proxying(kind, "myrepo")
+        .call(Method::POST, &transaction)
+        .await;
+
+    let expected = [
+        (not_open, StatusCode::NOT_FOUND, "not_open"),
+        (published, StatusCode::CONFLICT, "package_published"),
+        (committed, StatusCode::GONE, "committed"),
+        (aborted, StatusCode::CONFLICT, "committed"),
+        (expired, StatusCode::GONE, "expired"),
+        (proxied, StatusCode::CONFLICT, "proxied"),
+    ];
+
+    for (response, status, error) in expected {
+        assert_eq!(coded_json(response).await, refused(status, error));
     }
 }
 
@@ -2022,7 +2152,10 @@ async fn a_copy_with_an_expired_id_is_410(kind: Kind) {
     repo.mark(ID, TransactionState::Expired { at: now_unix() })
         .await;
 
-    assert_eq!(repo.copy_from("staging").await.0, StatusCode::GONE);
+    assert_eq!(
+        coded(repo.copy_from("staging").await),
+        refused(StatusCode::GONE, "expired")
+    );
 }
 
 async fn a_copy_with_an_id_that_uploads_committed_is_410(kind: Kind) {
@@ -2034,7 +2167,10 @@ async fn a_copy_with_an_id_that_uploads_committed_is_410(kind: Kind) {
 
     repo.commit(ID).await;
 
-    assert_eq!(repo.copy_from("staging").await.0, StatusCode::GONE);
+    assert_eq!(
+        coded(repo.copy_from("staging").await),
+        refused(StatusCode::GONE, "committed")
+    );
 }
 
 async fn a_copy_with_the_id_of_a_copy_of_another_source_is_409_and_changes_nothing(kind: Kind) {
@@ -2048,13 +2184,17 @@ async fn a_copy_with_the_id_of_a_copy_of_another_source_is_409_and_changes_nothi
 
     let before = (repo.stored().await, repo.internal().await);
 
-    let (other, _) = repo.copy_from("nightly").await;
+    let other = coded(repo.copy_from("nightly").await);
 
     let unchanged = (repo.stored().await, repo.internal().await) == before;
 
     assert_eq!(
         (other, unchanged, repo.copy_from("staging").await == first),
-        (StatusCode::CONFLICT, true, true)
+        (
+            refused(StatusCode::CONFLICT, "copy_of_another_source"),
+            true,
+            true
+        )
     );
 }
 
@@ -2255,6 +2395,39 @@ async fn two_copies_in_opposite_directions_both_end(kind: Kind) {
             [(); 2].map(|()| kind.paths(&["a", "b"]))
         )
     );
+}
+
+#[tokio::test]
+async fn each_coded_refusal_has_its_status_and_code() {
+    let table = [
+        (CodedRefusal::NotOpen, 404, "not_open"),
+        (CodedRefusal::NoSuchRepository, 404, "no_such_repository"),
+        (CodedRefusal::SourceChanged, 409, "source_changed"),
+        (
+            CodedRefusal::PublishedWithOtherBytes,
+            409,
+            "published_with_other_bytes",
+        ),
+        (CodedRefusal::PackagePublished, 409, "package_published"),
+        (CodedRefusal::OpenForUploads, 409, "open_for_uploads"),
+        (CodedRefusal::OpenForCopy, 409, "open_for_copy"),
+        (
+            CodedRefusal::CopyOfAnotherSource,
+            409,
+            "copy_of_another_source",
+        ),
+        (CodedRefusal::Proxied, 409, "proxied"),
+        (CodedRefusal::AbortOfCommitted, 409, "committed"),
+        (CodedRefusal::Committed, 410, "committed"),
+        (CodedRefusal::Expired, 410, "expired"),
+    ];
+
+    for (refusal, status, error) in table {
+        assert_eq!(
+            coded_json(refusal.into_response()).await,
+            refused(StatusCode::from_u16(status).unwrap(), error)
+        );
+    }
 }
 
 #[tokio::test]
