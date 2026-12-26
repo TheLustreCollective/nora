@@ -81,6 +81,22 @@ fn sidecar(key: &str) -> String {
     format!("{VALIDATORS_PREFIX}{key}")
 }
 
+impl Validators {
+    fn response_headers(&self) -> impl Iterator<Item = (header::HeaderName, &str)> {
+        [
+            (header::ETAG, self.etag.as_deref()),
+            (header::LAST_MODIFIED, self.last_modified.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, value?)))
+    }
+
+    /// The `ETag` when it names exact bytes: a weak one is no ground to join two parts of a file.
+    fn strong_etag(&self) -> Option<&str> {
+        self.etag.as_deref().filter(|etag| !etag.starts_with("W/"))
+    }
+}
+
 fn validators_of(headers: &reqwest::header::HeaderMap) -> Validators {
     let value = |name| {
         headers
@@ -292,7 +308,15 @@ async fn download(
     if let Some(upstream) = upstream.filter(|_| !internal) {
         let stored = snapshot.meta(&state, &key).await.is_some();
         if !stored || upstream.0.revalidate() {
-            return pull_through(&state, &key, path.clone(), &headers, upstream, stored).await;
+            return Box::pin(pull_through(
+                &state,
+                &key,
+                path.clone(),
+                &headers,
+                upstream,
+                stored,
+            ))
+            .await;
         }
     }
     let pull = match upstream {
@@ -309,13 +333,12 @@ async fn download(
     }
 }
 
-/// What a request joining a running fill needs: the spool file to open its own read handle on,
-/// the fill's progress, and the upstream's declared length.
 #[derive(Clone)]
 pub(crate) struct RawSpool {
     path: std::path::PathBuf,
     status: watch::Receiver<SpoolStatus>,
     content_length: Option<u64>,
+    validators: Validators,
     annotations: Annotations,
 }
 
@@ -724,15 +747,17 @@ async fn start_fill(
     })?;
     let (progress, status) = watch::channel(SpoolStatus::default());
     let annotations = upstream_annotations(url, response.headers());
+    let validators = validators_of(response.headers());
+    let held = match entry.revalidate() {
+        true => Held::Validated(validators.clone()),
+        false => Held::Recorded,
+    };
     let share = RawSpool {
         path: spool.path.clone(),
         status,
         content_length: response.content_length(),
+        validators,
         annotations: annotations.clone(),
-    };
-    let held = match entry.revalidate() {
-        true => Held::Validated(validators_of(response.headers())),
-        false => Held::Recorded,
     };
     Ok((
         share,
@@ -914,8 +939,6 @@ async fn fill_stored(mut status: watch::Receiver<SpoolStatus>) -> bool {
     whole
 }
 
-/// The response of a request served from a fill, read from the spool as it is written. The
-/// file has no hash yet, so there is no `ETag`.
 fn spool_response(
     state: &AppState,
     key: &str,
@@ -934,6 +957,9 @@ fn spool_response(
     if let Some(len) = share.content_length {
         builder = builder.header(header::CONTENT_LENGTH, len);
     }
+    for (name, value) in share.validators.response_headers() {
+        builder = builder.header(name, value);
+    }
     for (name, value) in share.annotations.response_headers() {
         builder = builder.header(name, value);
     }
@@ -942,6 +968,13 @@ fn spool_response(
             spool_follower(follower, share.status, 0, stall),
         ))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn is_kept_upstream_etag(state: &AppState, (key, path): (&str, &str), etag: &str) -> bool {
+    proxied(state, path).is_some()
+        && read_validators(&state.storage, &sidecar(key))
+            .await
+            .is_some_and(|kept| kept.strong_etag() == Some(etag))
 }
 
 /// Serve a stored file: `If-None-Match`, `Range` / `If-Range`, the streamed pin check and the
@@ -995,7 +1028,10 @@ async fn serve(
     // object would splice two versions together: an `If-Range` that no
     // longer matches the current ETag falls through to the full 200.
     let if_range_matches = match headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()) {
-        Some(v) => etag.as_deref() == Some(v.trim()),
+        Some(v) => {
+            etag.as_deref() == Some(v.trim())
+                || is_kept_upstream_etag(state, (key, &path), v.trim()).await
+        }
         None => true,
     };
     if if_range_matches {
@@ -1655,8 +1691,6 @@ async fn checked_head(
     }
 }
 
-/// Answer `HEAD` of a file not stored under a proxied prefix from a `HEAD` to the upstream, with
-/// its declared length and no `ETag`. Nothing is stored and no download starts.
 async fn upstream_head(
     state: &AppState,
     key: &str,
@@ -1697,9 +1731,13 @@ fn relayed_head(
     let mut builder = axum::http::Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, guess_content_type(key))
+        .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CACHE_CONTROL, &state.config.raw.cache_control);
     if let Some(len) = declared {
         builder = builder.header(header::CONTENT_LENGTH, len);
+    }
+    for (name, value) in validators_of(response.headers()).response_headers() {
+        builder = builder.header(name, value);
     }
     for (name, value) in upstream_annotations(url, response.headers()).response_headers() {
         builder = builder.header(name, value);
@@ -4182,7 +4220,7 @@ mod proxy_tests {
     }
 
     #[tokio::test]
-    async fn a_miss_is_streamed_without_an_etag_then_stored_with_its_pin_and_served_from_storage_while_the_upstream_answers_304(
+    async fn a_miss_is_streamed_with_the_upstream_etag_then_stored_with_its_pin_and_served_from_storage_while_the_upstream_answers_304(
     ) {
         let upstream = MockServer::start().await;
         Mock::given(method("GET"))
@@ -4208,7 +4246,7 @@ mod proxy_tests {
 
         let miss = send(&ctx.app, Method::GET, "/raw/up/tool/1.0/tool.zip", "").await;
         assert_eq!(miss.status(), StatusCode::OK);
-        assert!(miss.headers().get("etag").is_none());
+        assert_eq!(miss.headers()["etag"], "\"u1\"");
         assert_eq!(miss.headers()["content-length"], "8");
         assert_eq!(miss.headers()["content-disposition"], "attachment");
         assert_eq!(&body_bytes(miss).await[..], b"zipbytes");
@@ -5404,6 +5442,61 @@ mod proxy_tests {
 
         assert!(ctx.state.storage.stat("raw/up/tool.zip").await.is_none());
         assert_eq!(temp_files(&ctx), 0);
+    }
+
+    #[tokio::test]
+    async fn a_get_and_a_head_of_a_file_not_stored_pass_on_the_upstream_validators() {
+        let upstream = MockServer::start().await;
+        let answer = ResponseTemplate::new(200)
+            .insert_header("etag", "\"v1\"")
+            .insert_header("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT")
+            .set_body_bytes(b"0123456789".to_vec());
+        for verb in ["HEAD", "GET"] {
+            Mock::given(method(verb))
+                .respond_with(answer.clone())
+                .expect(1)
+                .mount(&upstream)
+                .await;
+        }
+        let ctx = proxied(&upstream.uri(), |_| {});
+
+        for verb in [Method::HEAD, Method::GET] {
+            let resp = send(&ctx.app, verb.clone(), "/raw/up/tool.zip", "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{verb}");
+            for (name, value) in [
+                ("etag", "\"v1\""),
+                ("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT"),
+                ("accept-ranges", "bytes"),
+                ("content-length", "10"),
+            ] {
+                assert_eq!(resp.headers()[name], value, "{verb} {name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_if_range_with_the_kept_upstream_etag_gets_its_range_of_the_stored_file() {
+        let upstream = MockServer::start().await;
+        let ctx = revalidated(&upstream.uri(), |_| {});
+
+        for (file, kept, if_range, status, body) in [
+            ("strong.bin", "\"v1\"", "\"v1\"", 206, "456789"),
+            ("other.bin", "\"v1\"", "\"v0\"", 200, "0123456789"),
+            ("weak.bin", "W/\"v1\"", "W/\"v1\"", 200, "0123456789"),
+        ] {
+            answers(&upstream, file, kept, ResponseTemplate::new(304)).await;
+            stored_copy(&ctx, file, b"0123456789", Some(kept)).await;
+            let resp = send_with_headers(
+                &ctx.app,
+                Method::GET,
+                &format!("/raw/up/{file}"),
+                vec![("range", "bytes=4-"), ("if-range", if_range)],
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), status, "{file} {if_range}");
+            assert_eq!(&body_bytes(resp).await[..], body.as_bytes(), "{file}");
+        }
     }
 
     #[tokio::test]
