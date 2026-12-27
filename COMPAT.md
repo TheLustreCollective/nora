@@ -249,8 +249,12 @@ second `GET` is the same file from storage.
   `raw/`; backup and migrate carry them. So a client that got the start of a file with the upstream
   `ETag` resumes after the store: `If-Range` with that `ETag`, when it is strong, gets its range of
   the stored file, as `If-Range` with the sha-256 `ETag` does; another `If-Range` gets the whole file
-  with 200. Without `revalidate` they serve only this: the upstream is not asked. A file that NORA
-  stored before it kept them has none, and gets 200 with the whole file for an upstream `ETag`.
+  with 200. Without `revalidate` they serve only this: the upstream is not asked. The record names
+  the sha-256 of the file it was written for, and the upstream `ETag` counts only while the stored
+  file has that sha-256: after another file took its place (an upload while the path was under no
+  prefix, a restore), the answer is 200 with the whole file. The same holds for a record with no
+  sha-256, which an older build wrote under a `revalidate = true` prefix, until the file is
+  downloaded again.
 - Redirects are followed (GitHub release assets redirect to another host); the client gets the
   file, never the `Location`. As for every upstream, a hop to an inside address that the
   operator did not name is refused with 502 (#1379).

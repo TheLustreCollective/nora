@@ -2200,7 +2200,11 @@ pub(crate) async fn write_validators(storage: &crate::Storage, key: &str, v: &Va
     }
 }
 
-pub(crate) async fn write_validator_sidecar(storage: &crate::Storage, key: &str, v: &Validators) {
+pub(crate) async fn write_validator_sidecar(
+    storage: &crate::Storage,
+    key: &str,
+    v: &impl serde::Serialize,
+) {
     if let Ok(data) = serde_json::to_vec(v) {
         if let Err(e) = storage.put(&validators_key(key), &data).await {
             tracing::warn!(key = %key, error = ?e, "failed to write validator sidecar");

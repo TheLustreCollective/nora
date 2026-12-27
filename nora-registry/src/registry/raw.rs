@@ -102,6 +102,14 @@ impl Validators {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FileValidators {
+    #[serde(flatten)]
+    validators: Validators,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+}
+
 fn validators_of(headers: &reqwest::header::HeaderMap) -> Validators {
     let value = |name| {
         headers
@@ -1153,7 +1161,11 @@ async fn store(
             guard.disarm();
             state.repo_index.invalidate("raw");
             let (Held::Recorded(validators) | Held::Validated(validators)) = held;
-            write_validator_sidecar(&state.storage, &sidecar(key), validators).await;
+            let record = FileValidators {
+                validators: validators.clone(),
+                sha256: Some(sha256.to_string()),
+            };
+            write_validator_sidecar(&state.storage, &sidecar(key), &record).await;
             Ok(())
         }
         Err(e) => {
@@ -1272,11 +1284,21 @@ async fn spool_response(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-async fn is_kept_upstream_etag(state: &AppState, (key, path): (&str, &str), etag: &str) -> bool {
-    proxied(state, path).is_some()
-        && read_validators(&state.storage, &sidecar(key))
-            .await
-            .is_some_and(|kept| kept.strong_etag() == Some(etag))
+async fn is_upstream_etag_of(
+    state: &AppState,
+    (key, path): (&str, &str),
+    stored_sha256: &str,
+    etag: &str,
+) -> bool {
+    if proxied(state, path).is_none() {
+        return false;
+    }
+    let Ok(record) = state.storage.get(&validators_key(&sidecar(key))).await else {
+        return false;
+    };
+    serde_json::from_slice::<FileValidators>(&record).is_ok_and(|kept| {
+        kept.sha256.as_deref() == Some(stored_sha256) && kept.validators.strong_etag() == Some(etag)
+    })
 }
 
 /// Serve a stored file: `If-None-Match`, `Range` / `If-Range`, the streamed pin check and the
@@ -1329,12 +1351,14 @@ async fn serve(
     // Raw objects are overwritable, so a resumed range against a replaced
     // object would splice two versions together: an `If-Range` that no
     // longer matches the current ETag falls through to the full 200.
-    let if_range_matches = match headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()) {
-        Some(v) => {
+    let if_range = headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok());
+    let if_range_matches = match (if_range, recorded.sha256.as_deref()) {
+        (Some(v), Some(sha256)) => {
             etag.as_deref() == Some(v.trim())
-                || is_kept_upstream_etag(state, (key, &path), v.trim()).await
+                || is_upstream_etag_of(state, (key, &path), sha256, v.trim()).await
         }
-        None => true,
+        (Some(_), None) => false,
+        (None, _) => true,
     };
     if if_range_matches {
         let mut extra = vec![(
@@ -5544,8 +5568,16 @@ mod proxy_tests {
             last_modified: Some(DATE.into()),
             checked: None,
         };
-        crate::registry::write_validators(&ctx.state.storage, &super::sidecar(&key), &validators)
-            .await;
+        let record = super::FileValidators {
+            validators,
+            sha256: Some(hex::encode(sha2::Sha256::digest(body))),
+        };
+        crate::registry::write_validator_sidecar(
+            &ctx.state.storage,
+            &super::sidecar(&key),
+            &record,
+        )
+        .await;
     }
 
     async fn answers(upstream: &MockServer, file: &str, etag: &str, answer: ResponseTemplate) {
@@ -6307,6 +6339,76 @@ mod proxy_tests {
             assert_eq!(resp.status(), status, "{file} {if_range}");
             assert_eq!(&body_bytes(resp).await[..], body.as_bytes(), "{file}");
         }
+    }
+
+    fn on_storage_of(ctx: &TestContext, upstream: Option<&str>) -> TestContext {
+        let entry = upstream.map(|url| crate::config::RepoProxyEntry::Simple(url.to_string()));
+        crate::test_helpers::create_test_context_with_storage_and_config(
+            ctx.state.storage.clone(),
+            |cfg| {
+                cfg.raw
+                    .proxies
+                    .extend(entry.map(|entry| ("up".into(), entry)))
+            },
+        )
+    }
+
+    async fn resumed(ctx: &TestContext) -> (StatusCode, Vec<u8>) {
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/raw/up/tool.zip",
+            vec![("range", "bytes=4-"), ("if-range", "\"v1\"")],
+            "",
+        )
+        .await;
+        (resp.status(), body_bytes(resp).await.to_vec())
+    }
+
+    #[tokio::test]
+    async fn an_upstream_etag_is_no_if_range_match_for_a_file_uploaded_while_the_prefix_was_hosted()
+    {
+        let upstream = tool_upstream(b"0123456789", &[("etag", "\"v1\"")]).await;
+        let before = proxied(&upstream.uri(), |_| {});
+        let cold = send(&before.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(&body_bytes(cold).await[..], b"0123456789");
+        before.state.cache_writes.settled().await;
+        let rest = (StatusCode::PARTIAL_CONTENT, b"456789".to_vec());
+        assert_eq!(resumed(&before).await, rest);
+
+        let hosted = on_storage_of(&before, None);
+        let old = format!("\"{}\"", hex::encode(sha2::Sha256::digest(b"0123456789")));
+        let put = send_with_headers(
+            &hosted.app,
+            Method::PUT,
+            "/raw/up/tool.zip",
+            vec![("if-match", &old)],
+            "abcdefghij",
+        )
+        .await;
+        assert_eq!(put.status(), StatusCode::OK);
+
+        let back = on_storage_of(&before, Some(&upstream.uri()));
+        assert_eq!(
+            resumed(&back).await,
+            (StatusCode::OK, b"abcdefghij".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upstream_etag_kept_with_no_sha256_is_no_if_range_match() {
+        let ctx = proxied(&never_asked().await.uri(), |_| {});
+        stored_copy(&ctx, "tool.zip", b"0123456789", Some("\"v1\"")).await;
+        let rest = (StatusCode::PARTIAL_CONTENT, b"456789".to_vec());
+        assert_eq!(resumed(&ctx).await, rest);
+
+        let sidecar = super::sidecar("raw/up/tool.zip");
+        let validators = sidecar_of(&ctx, "raw/up/tool.zip").await.unwrap();
+        crate::registry::write_validators(&ctx.state.storage, &sidecar, &validators).await;
+        assert_eq!(
+            resumed(&ctx).await,
+            (StatusCode::OK, b"0123456789".to_vec())
+        );
     }
 
     #[tokio::test]
