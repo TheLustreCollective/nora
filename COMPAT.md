@@ -245,8 +245,12 @@ second `GET` is the same file from storage.
   `x-nora-stale: true`. A changed file that declares a length above `raw.max_file_size` is 413,
   and the stored copy stays. An upstream that sends neither `ETag` nor `Last-Modified` gets a plain
   `GET`, so the file is downloaded again on each read.
-- The upstream validators of a `revalidate = true` prefix are kept under `.nora-validators/`,
-  outside `raw/`; backup and migrate carry them.
+- The upstream validators of each downloaded file are kept under `.nora-validators/`, outside
+  `raw/`; backup and migrate carry them. So a client that got the start of a file with the upstream
+  `ETag` resumes after the store: `If-Range` with that `ETag`, when it is strong, gets its range of
+  the stored file, as `If-Range` with the sha-256 `ETag` does; another `If-Range` gets the whole file
+  with 200. Without `revalidate` they serve only this: the upstream is not asked. A file that NORA
+  stored before it kept them has none, and gets 200 with the whole file for an upstream `ETag`.
 - Redirects are followed (GitHub release assets redirect to another host); the client gets the
   file, never the `Location`. As for every upstream, a hop to an inside address that the
   operator did not name is refused with 502 (#1379).
@@ -277,9 +281,8 @@ second `GET` is the same file from storage.
 - For a file not stored, an upstream 4xx is 404; an upstream failure is 502, 503 while the prefix's
   circuit breaker is open (each prefix has its own), 429 with `Retry-After` when the upstream
   rate-limits.
-- `PUT` under a prefix answers 409. `DELETE` removes the stored copy (and its validators, with
-  `revalidate = true`), so the next `GET` fetches the file again; `DELETE` of a file not stored is
-  404.
+- `PUT` under a prefix answers 409. `DELETE` removes the stored copy and its validators, so the next
+  `GET` fetches the file again; `DELETE` of a file not stored is 404.
 - `HEAD` of a file not stored sends `HEAD` to the upstream and answers with its `Content-Length`,
   `ETag`, `Last-Modified` and `X-Nora-Meta-*` annotations; nothing is stored and no download starts. A
   declared length above `raw.max_file_size` is 413. `HEAD` of a stored file answers from storage without `revalidate`.

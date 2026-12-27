@@ -401,7 +401,7 @@ fn open_ended_start(range: &HeaderValue) -> Option<u64> {
 /// What a stored proxied file is held to.
 enum Held {
     /// `revalidate = false`: the sha-256 of the first download of its path.
-    Recorded,
+    Recorded(Validators),
     /// `revalidate = true`: the upstream validators of its last download.
     Validated(Validators),
 }
@@ -636,6 +636,7 @@ async fn whole_fill(
 ) -> Result<(), Refusal> {
     let (url, response) = first_download(state, path, (entry, rest)).await?;
     let annotations = upstream_annotations(&url, response.headers());
+    let held = Held::Recorded(validators_of(response.headers()));
     let SpoolFile {
         path: spooled,
         file,
@@ -650,7 +651,7 @@ async fn whole_fill(
         key,
         path,
         (&spooled, &sha256),
-        (&Held::Recorded, &annotations),
+        (&held, &annotations),
         &mut guard,
     )
     .await
@@ -828,7 +829,7 @@ async fn start_fill(
     let validators = validators_of(response.headers());
     let held = match entry.revalidate() {
         true => Held::Validated(validators.clone()),
-        false => Held::Recorded,
+        false => Held::Recorded(validators.clone()),
     };
     let exact = ExactFile::of(&validators, response.content_length());
     let share = RawSpool {
@@ -1118,7 +1119,7 @@ async fn store(
 ) -> Result<(), Refusal> {
     let lock = state.publish_lock(key);
     let _locked = lock.lock().await;
-    if let Held::Recorded = held {
+    if let Held::Recorded(_) = held {
         hold_to_recorded_sha256(state, path, sha256).await?;
     }
     match state
@@ -1129,9 +1130,8 @@ async fn store(
         Ok(()) => {
             guard.disarm();
             state.repo_index.invalidate("raw");
-            if let Held::Validated(validators) = held {
-                write_validator_sidecar(&state.storage, &sidecar(key), validators).await;
-            }
+            let (Held::Recorded(validators) | Held::Validated(validators)) = held;
+            write_validator_sidecar(&state.storage, &sidecar(key), validators).await;
             Ok(())
         }
         Err(e) => {
@@ -1867,7 +1867,7 @@ async fn delete_file(
     }
     match state.storage.delete(&key).await {
         Ok(()) => {
-            if proxied(&state, &path).is_some_and(|(entry, _)| entry.revalidate()) {
+            if proxied(&state, &path).is_some() {
                 remove_sidecar(&state, &sidecar(&key)).await;
             }
             state.audit.log(AuditEntry::new(
@@ -5303,22 +5303,25 @@ mod proxy_tests {
             ],
         )
         .await;
-        let ctx = revalidated(&upstream.uri(), |_| {});
+        for ctx in [
+            revalidated(&upstream.uri(), |_| {}),
+            proxied(&upstream.uri(), |_| {}),
+        ] {
+            let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+            assert_eq!(&body_bytes(get).await[..], b"tool");
+            ctx.state.cache_writes.settled().await;
 
-        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
-        assert_eq!(&body_bytes(get).await[..], b"tool");
-        ctx.state.cache_writes.settled().await;
-
-        let kept = sidecar_of(&ctx, "raw/up/tool.zip").await.unwrap();
-        assert_eq!(kept.etag.as_deref(), Some("\"v1\""));
-        assert_eq!(
-            kept.last_modified.as_deref(),
-            Some("Wed, 01 Jan 2025 00:00:00 GMT")
-        );
-        assert_eq!(
-            ctx.state.storage.list("").await.unwrap(),
-            vec!["raw/up/tool.zip".to_string()]
-        );
+            let kept = sidecar_of(&ctx, "raw/up/tool.zip").await.unwrap();
+            assert_eq!(kept.etag.as_deref(), Some("\"v1\""));
+            assert_eq!(
+                kept.last_modified.as_deref(),
+                Some("Wed, 01 Jan 2025 00:00:00 GMT")
+            );
+            assert_eq!(
+                ctx.state.storage.list("").await.unwrap(),
+                vec!["raw/up/tool.zip".to_string()]
+            );
+        }
     }
 
     #[tokio::test]
@@ -5350,16 +5353,51 @@ mod proxy_tests {
     #[tokio::test]
     async fn a_purge_of_a_proxied_file_removes_its_validators() {
         let upstream = tool_upstream(b"tool", &[("etag", "\"v1\"")]).await;
-        let ctx = revalidated(&upstream.uri(), |_| {});
+        for ctx in [
+            revalidated(&upstream.uri(), |_| {}),
+            proxied(&upstream.uri(), |_| {}),
+        ] {
+            for _download in ["first", "after the delete"] {
+                let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+                assert_eq!(&body_bytes(get).await[..], b"tool");
+                ctx.state.cache_writes.settled().await;
+                let kept = sidecar_of(&ctx, "raw/up/tool.zip").await.unwrap();
+                assert_eq!(kept.etag.as_deref(), Some("\"v1\""));
 
-        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
-        assert_eq!(&body_bytes(get).await[..], b"tool");
-        ctx.state.cache_writes.settled().await;
-        assert!(sidecar_of(&ctx, "raw/up/tool.zip").await.is_some());
+                let delete = send(&ctx.app, Method::DELETE, "/raw/up/tool.zip", "").await;
+                assert_eq!(delete.status(), StatusCode::NO_CONTENT);
+                assert_eq!(sidecar_of(&ctx, "raw/up/tool.zip").await, None);
+            }
+        }
+    }
 
-        let delete = send(&ctx.app, Method::DELETE, "/raw/up/tool.zip", "").await;
-        assert_eq!(delete.status(), StatusCode::NO_CONTENT);
-        assert_eq!(sidecar_of(&ctx, "raw/up/tool.zip").await, None);
+    #[tokio::test]
+    async fn without_revalidate_an_if_range_with_the_upstream_etag_gets_its_range_after_the_store()
+    {
+        for (etag, if_range, status, body) in [
+            ("\"v1\"", "\"v1\"", 206, "456789"),
+            ("\"v1\"", "\"v0\"", 200, "0123456789"),
+            ("W/\"v1\"", "W/\"v1\"", 200, "0123456789"),
+        ] {
+            let upstream = tool_upstream(b"0123456789", &[("etag", etag)]).await;
+            let ctx = proxied(&upstream.uri(), |_| {});
+            let cold = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+            assert_eq!(cold.headers()["etag"], etag);
+            assert_eq!(&body_bytes(cold).await[..], b"0123456789");
+            ctx.state.cache_writes.settled().await;
+
+            let resp = send_with_headers(
+                &ctx.app,
+                Method::GET,
+                "/raw/up/tool.zip",
+                vec![("range", "bytes=4-"), ("if-range", if_range)],
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), status, "{etag} {if_range}");
+            assert_eq!(&body_bytes(resp).await[..], body.as_bytes());
+            assert_eq!(asked_headers(&upstream).await.len(), 1);
+        }
     }
 
     const DATE: &str = "Wed, 01 Jan 2025 00:00:00 GMT";
@@ -5833,13 +5871,50 @@ mod proxy_tests {
         assert_eq!(asked.len(), 1);
         assert!(asked[0].get("if-none-match").is_none());
         assert!(asked[0].get("if-modified-since").is_none());
-        assert_eq!(sidecar_of(&ctx, "raw/up/tool.zip").await, None);
+        let kept = sidecar_of(&ctx, "raw/up/tool.zip").await.unwrap();
+        assert_eq!(kept.etag.as_deref(), Some("\"v1\""));
         assert!(ctx
             .state
             .storage
             .stat(&super::pin_record_key("up/tool.zip"))
             .await
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn a_prefix_changed_to_revalidate_checks_its_files_on_the_validators_it_kept_before() {
+        let upstream = MockServer::start().await;
+        answers(&upstream, "tool.zip", "\"v1\"", ResponseTemplate::new(304)).await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "\"v1\"")
+                    .set_body_bytes(b"tool".to_vec()),
+            )
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let before = proxied(&upstream.uri(), |_| {});
+        let get = send(&before.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(&body_bytes(get).await[..], b"tool");
+        before.state.cache_writes.settled().await;
+
+        let entry = crate::config::RepoProxyEntry::Full(crate::config::RepoProxy {
+            url: upstream.uri(),
+            auth: None,
+            revalidate: true,
+        });
+        let after = crate::test_helpers::create_test_context_with_storage_and_config(
+            before.state.storage.clone(),
+            |cfg| {
+                cfg.raw.proxies.insert("up".into(), entry);
+            },
+        );
+        let get = send(&after.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert!(!is_stale(&get));
+        assert_eq!(&body_bytes(get).await[..], b"tool");
+        assert_eq!(asked_headers(&upstream).await[1]["if-none-match"], "\"v1\"");
     }
 
     #[tokio::test]
