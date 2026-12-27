@@ -26,8 +26,6 @@ use nora_registry::annotations::Annotations;
 /// tolerated download instead.
 const STREAM_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// The size of one multipart upload part, and of the read buffer that feeds it, so that one
-/// write starts one part at most.
 const PART_SIZE: usize = 5 * 1024 * 1024;
 
 /// Parts of one multipart upload that upload in parallel; the next read waits for one to end.
@@ -557,6 +555,21 @@ fn map_err(e: object_store::Error) -> StorageError {
     }
 }
 
+async fn write_parts(file: &mut tokio::fs::File, writer: &mut WriteMultipart) -> Result<()> {
+    let mut buf = vec![0u8; PART_SIZE];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        writer.write(&buf[..n]);
+        writer
+            .wait_for_capacity(PARTS_IN_FLIGHT)
+            .await
+            .map_err(map_err)?;
+    }
+}
+
 #[async_trait]
 impl StorageBackend for ObjectStorage {
     async fn put(
@@ -931,18 +944,9 @@ impl StorageBackend for ObjectStorage {
             .await
             .map_err(map_err)?;
         let mut writer = WriteMultipart::new_with_chunk_size(upload, PART_SIZE);
-
-        let mut buf = vec![0u8; PART_SIZE];
-        loop {
-            let n = file.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            writer
-                .wait_for_capacity(PARTS_IN_FLIGHT)
-                .await
-                .map_err(map_err)?;
-            writer.write(&buf[..n]);
+        if let Err(e) = write_parts(&mut file, &mut writer).await {
+            let _ = writer.abort().await;
+            return Err(e);
         }
         writer.finish().await.map_err(map_err)?;
 
@@ -1189,20 +1193,20 @@ mod tests {
             .is_none());
     }
 
-    /// The parts of [`SlowParts`] uploads that upload now, and the most that ever did at once.
     #[derive(Debug, Default)]
-    struct InFlight {
-        now: std::sync::atomic::AtomicUsize,
-        most: std::sync::atomic::AtomicUsize,
+    struct UploadLog {
+        parts_now: std::sync::atomic::AtomicUsize,
+        most_parts_at_once: std::sync::atomic::AtomicUsize,
+        aborts: std::sync::atomic::AtomicUsize,
     }
 
-    /// An in-memory store whose every part upload takes one second of the test clock. On a
-    /// paused clock that second passes only when no task can run and no file read is open, so
-    /// a part ends only when the writer waits for it: a store slower than the disk.
-    #[derive(Debug)]
+    /// On a paused clock the time of a part passes only when no task can run and no file read is
+    /// open, so a part ends only when the writer waits for it: a store slower than the disk.
+    #[derive(Debug, Default)]
     struct SlowParts {
         inner: object_store::memory::InMemory,
-        in_flight: std::sync::Arc<InFlight>,
+        log: std::sync::Arc<UploadLog>,
+        failing_part: Option<usize>,
     }
 
     impl std::fmt::Display for SlowParts {
@@ -1230,7 +1234,9 @@ mod tests {
             let inner = self.inner.put_multipart_opts(location, opts).await?;
             Ok(Box::new(SlowPartUpload {
                 inner,
-                in_flight: std::sync::Arc::clone(&self.in_flight),
+                log: std::sync::Arc::clone(&self.log),
+                failing_part: self.failing_part,
+                parts: 0,
             }))
         }
 
@@ -1276,20 +1282,31 @@ mod tests {
     #[derive(Debug)]
     struct SlowPartUpload {
         inner: Box<dyn object_store::MultipartUpload>,
-        in_flight: std::sync::Arc<InFlight>,
+        log: std::sync::Arc<UploadLog>,
+        failing_part: Option<usize>,
+        parts: usize,
     }
 
     #[async_trait]
     impl object_store::MultipartUpload for SlowPartUpload {
         fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
             use std::sync::atomic::Ordering::SeqCst;
-            let now = self.in_flight.now.fetch_add(1, SeqCst) + 1;
-            self.in_flight.most.fetch_max(now, SeqCst);
+            let now = self.log.parts_now.fetch_add(1, SeqCst) + 1;
+            self.log.most_parts_at_once.fetch_max(now, SeqCst);
+            self.parts += 1;
+            let fails = self.failing_part == Some(self.parts);
+            let longer_than_the_part_before = std::time::Duration::from_secs(self.parts as u64);
             let part = self.inner.put_part(data);
-            let in_flight = std::sync::Arc::clone(&self.in_flight);
+            let log = std::sync::Arc::clone(&self.log);
             Box::pin(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                in_flight.now.fetch_sub(1, SeqCst);
+                tokio::time::sleep(longer_than_the_part_before).await;
+                log.parts_now.fetch_sub(1, SeqCst);
+                if fails {
+                    return Err(object_store::Error::Generic {
+                        store: "SlowParts",
+                        source: "the part is refused".into(),
+                    });
+                }
                 part.await
             })
         }
@@ -1299,6 +1316,9 @@ mod tests {
         }
 
         async fn abort(&mut self) -> object_store::Result<()> {
+            self.log
+                .aborts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.abort().await
         }
     }
@@ -1307,13 +1327,13 @@ mod tests {
     /// `PARTS_IN_FLIGHT` parts at once, so its parts do not collect in memory; the object
     /// holds the file, in part order, and its pin.
     #[tokio::test(start_paused = true)]
-    async fn a_large_file_uploads_with_at_most_parts_in_flight() {
-        let in_flight = std::sync::Arc::new(InFlight::default());
+    async fn a_large_file_uploads_with_at_most_four_parts_in_flight() {
+        let log = std::sync::Arc::new(UploadLog::default());
         let storage = ObjectStorage::over(Box::new(SlowParts {
-            inner: object_store::memory::InMemory::new(),
-            in_flight: std::sync::Arc::clone(&in_flight),
+            log: std::sync::Arc::clone(&log),
+            ..Default::default()
         }));
-        let mut data = vec![0u8; 3 * PARTS_IN_FLIGHT * PART_SIZE + 1];
+        let mut data = vec![0u8; 13 * PART_SIZE + 1];
         for (n, part) in data.chunks_mut(PART_SIZE).enumerate() {
             part.fill(n as u8);
         }
@@ -1327,14 +1347,51 @@ mod tests {
             .await
             .unwrap();
 
-        let most = in_flight.most.load(std::sync::atomic::Ordering::SeqCst);
-        assert!(
-            most <= PARTS_IN_FLIGHT,
-            "{most} parts in flight, the bound is {PARTS_IN_FLIGHT}"
-        );
+        let most = log
+            .most_parts_at_once
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(most, 4, "parts in flight at once");
         let (stored, recorded) = storage.get("raw/large.bin").await.unwrap();
         assert!(stored == data, "the object holds the file");
         assert_eq!(recorded.sha256, Some(sha));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_multipart_upload_is_aborted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("large.bin");
+        std::fs::write(&file, vec![0u8; 6 * PART_SIZE + 1]).unwrap();
+        let opens_but_does_not_read = dir.path();
+        for (case, src, failing_part) in [
+            ("an early part", file.as_path(), Some(2)),
+            ("the last part", file.as_path(), Some(7)),
+            ("a read of the file", opens_but_does_not_read, None),
+        ] {
+            let log = std::sync::Arc::new(UploadLog::default());
+            let storage = ObjectStorage::over(Box::new(SlowParts {
+                log: std::sync::Arc::clone(&log),
+                failing_part,
+                ..Default::default()
+            }));
+
+            let written = storage
+                .put_from_path("raw/large.bin", src, None, &Annotations::default())
+                .await;
+
+            assert!(written.is_err(), "{case} fails, and so does the write");
+            assert!(
+                matches!(
+                    storage.get("raw/large.bin").await,
+                    Err(StorageError::NotFound)
+                ),
+                "{case} fails: no object"
+            );
+            assert_eq!(
+                log.aborts.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{case} fails: one abort"
+            );
+        }
     }
 
     #[test]

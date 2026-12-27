@@ -344,7 +344,7 @@ fn print_retention_skipped(result: &retention::RetentionResult) {
 /// The line the retention scheduler logs when a pass ends, and whether the pass was complete:
 /// incomplete when it left a registry alone because a listing failed, a repository because a
 /// stopped commit was not completed, or a version because its age was unknown, or when a step
-/// failed, each named.
+/// failed, all named.
 fn retention_done_line(result: &retention::RetentionResult) -> (bool, String) {
     let totals = format!(
         "{:.1}s — {}, {} keys, {} bytes freed",
