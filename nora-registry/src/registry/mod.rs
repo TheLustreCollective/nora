@@ -816,16 +816,49 @@ impl Retry {
     }
 }
 
+const RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug)]
+enum Whole {
+    EachAttempt(Duration),
+    AllAttemptsUntil(tokio::time::Instant),
+}
+
+impl Whole {
+    fn left(self) -> Duration {
+        match self {
+            Self::EachAttempt(whole) => whole,
+            Self::AllAttemptsUntil(end) => {
+                end.saturating_duration_since(tokio::time::Instant::now())
+            }
+        }
+    }
+
+    fn outlasts(self, pause: Duration) -> bool {
+        match self {
+            Self::EachAttempt(_) => true,
+            Self::AllAttemptsUntil(_) => self.left() > pause,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timeouts {
-    pub(crate) whole: Duration,
+    whole: Whole,
     pub(crate) headers: Option<Duration>,
 }
 
 impl Timeouts {
     pub(crate) fn whole(whole: Duration) -> Self {
         Self {
-            whole,
+            whole: Whole::EachAttempt(whole),
+            headers: None,
+        }
+    }
+
+    pub(crate) fn until(end: tokio::time::Instant) -> Self {
+        Self {
+            whole: Whole::AllAttemptsUntil(end),
             headers: None,
         }
     }
@@ -860,7 +893,7 @@ where
     let attempts = retry.attempts();
 
     for attempt in 0..attempts {
-        let last = attempt + 1 == attempts;
+        let retries = || attempt + 1 < attempts && timeouts.whole.outlasts(RETRY_PAUSE);
         // A second attempt follows a 5xx or a network error a second later; a 429 another request
         // got from this upstream meanwhile opened its window, which this attempt respects too.
         if limited && attempt > 0 {
@@ -869,7 +902,9 @@ where
                 return Err(e);
             }
         }
-        let mut request = client.request(method.clone(), url).timeout(timeouts.whole);
+        let mut request = client
+            .request(method.clone(), url)
+            .timeout(timeouts.whole.left());
         if let Some(value) = &auth_header {
             request = request.header(header::AUTHORIZATION, value.clone());
         }
@@ -976,12 +1011,12 @@ where
                         On4xx::Status => ProxyError::Upstream(status),
                     });
                 }
-                if !last {
+                if retries() {
                     UPSTREAM_REQUEST_DURATION
                         .with_label_values(&[registry_str, "5xx"])
                         .observe(elapsed);
                     tracing::debug!(url, status, "upstream 5xx, retrying in 1s");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    tokio::time::sleep(RETRY_PAUSE).await;
                     continue;
                 }
                 UPSTREAM_REQUEST_DURATION
@@ -996,9 +1031,9 @@ where
                 UPSTREAM_REQUEST_DURATION
                     .with_label_values(&[registry_str, status_label])
                     .observe(elapsed);
-                if !last {
+                if retries() {
                     tracing::debug!(url, error = %error, "upstream error, retrying in 1s");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    tokio::time::sleep(RETRY_PAUSE).await;
                     continue;
                 }
                 cb.record_failure(&cb_key, probe);

@@ -5,7 +5,7 @@ use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::circuit_breaker::BreakerScope;
-use crate::config::{RepoProxyEntry, UpstreamAuth};
+use crate::config::{RawConfig, RepoProxyEntry, UpstreamAuth};
 use crate::proxy_coalesce::{Flight, Lease};
 use crate::registry::spool::{
     self, spool_follower, SpoolFailure, SpoolFile, SpoolStatus, SpoolWriter,
@@ -413,6 +413,7 @@ struct OwnFill {
     entry: RepoProxyEntry,
     url: reqwest::Url,
     response: reqwest::Response,
+    deadline: Instant,
     exact: Option<ExactFile>,
     held: Held,
     spool: SpoolFile,
@@ -490,7 +491,7 @@ async fn pull_through(
     for _attempt in 0..2 {
         let asked = ask(state, key, &path, (entry, rest), stored);
         let flight = if state.config.server.proxy_coalesce {
-            let budget = crate::proxy_coalesce::follower_budget(state.config.raw.proxy_timeout);
+            let budget = longest_fill_wait(&state.config.raw);
             state
                 .raw_fills
                 .leased(key, "raw", budget, || async { Some(asked.await) })
@@ -601,10 +602,19 @@ async fn ask(
     asked.unwrap_or_else(|refusal| (RawAnswer::Refused(refusal), None))
 }
 
+fn fill_deadline(raw: &RawConfig) -> Instant {
+    Instant::now() + Duration::from_secs(raw.proxy_timeout)
+}
+
+fn longest_fill_wait(raw: &RawConfig) -> Duration {
+    Duration::from_secs(raw.proxy_timeout + 30)
+}
+
 async fn first_download(
     state: &AppState,
     path: &str,
     (entry, rest): (&RepoProxyEntry, &str),
+    deadline: Instant,
 ) -> Result<(reqwest::Url, reqwest::Response), Refusal> {
     let url = upstream_url(entry.url(), rest).ok_or(Refusal::BadUrl)?;
     let response = fetch(
@@ -612,6 +622,7 @@ async fn first_download(
         (path, entry),
         (&reqwest::Method::GET, &url),
         Question::First,
+        deadline,
     )
     .await
     .map_err(|e| Refusal::Upstream(UpstreamMiss::of(&e)))?;
@@ -623,8 +634,9 @@ async fn first_fill(
     path: &str,
     (entry, rest): (&RepoProxyEntry, &str),
 ) -> Result<(RawAnswer, Option<OwnFill>), Refusal> {
-    let (url, response) = first_download(state, path, (entry, rest)).await?;
-    let (share, own) = start_fill(state, entry, &url, response).await?;
+    let deadline = fill_deadline(&state.config.raw);
+    let (url, response) = first_download(state, path, (entry, rest), deadline).await?;
+    let (share, own) = start_fill(state, entry, &url, response, deadline).await?;
     Ok((RawAnswer::Fill(share), Some(own)))
 }
 
@@ -634,7 +646,8 @@ async fn whole_fill(
     path: &str,
     (entry, rest): (&RepoProxyEntry, &str),
 ) -> Result<(), Refusal> {
-    let (url, response) = first_download(state, path, (entry, rest)).await?;
+    let deadline = fill_deadline(&state.config.raw);
+    let (url, response) = first_download(state, path, (entry, rest), deadline).await?;
     let annotations = upstream_annotations(&url, response.headers());
     let held = Held::Recorded(validators_of(response.headers()));
     let SpoolFile {
@@ -666,16 +679,18 @@ async fn check(
     let url = upstream_url(entry.url(), rest).ok_or(Refusal::BadUrl)?;
     let validators = read_validators(&state.storage, &sidecar(key)).await;
     let condition = condition(validators.as_ref());
+    let deadline = fill_deadline(&state.config.raw);
     match fetch(
         state,
         (path, entry),
         (&reqwest::Method::GET, &url),
         Question::Check(condition),
+        deadline,
     )
     .await
     {
         Ok(response) => {
-            let (share, own) = start_fill(state, entry, &url, response).await?;
+            let (share, own) = start_fill(state, entry, &url, response, deadline).await?;
             Ok((RawAnswer::Fill(share), Some(own)))
         }
         Err(e) => {
@@ -723,10 +738,11 @@ async fn fetch(
     (path, entry): (&str, &RepoProxyEntry),
     (method, url): (&reqwest::Method, &reqwest::Url),
     question: Question<'_>,
+    deadline: Instant,
 ) -> Result<reqwest::Response, ProxyError> {
     let prefix = path.split_once('/').map_or(path, |(prefix, _)| prefix);
     let raw = &state.config.raw;
-    let whole = Timeouts::whole(std::time::Duration::from_secs(raw.proxy_timeout));
+    let whole = Timeouts::until(deadline);
     let (timeouts, retry, condition) = match question {
         Question::First => (whole, Retry::Once, None),
         Question::Check(condition) => {
@@ -818,6 +834,7 @@ async fn start_fill(
     entry: &RepoProxyEntry,
     url: &reqwest::Url,
     response: reqwest::Response,
+    deadline: Instant,
 ) -> Result<(RawSpool, OwnFill), Refusal> {
     let spool = spool_for(state, url, &response).await?;
     let follower = spool.follower().await.map_err(|e| {
@@ -845,6 +862,7 @@ async fn start_fill(
             entry: entry.clone(),
             url: url.clone(),
             response,
+            deadline,
             exact,
             held,
             spool,
@@ -878,6 +896,7 @@ fn spawn_fill(
         entry,
         url,
         response,
+        deadline,
         exact,
         held,
         spool,
@@ -900,12 +919,13 @@ fn spawn_fill(
             path: &path,
             entry: &entry,
             url: &url,
+            deadline,
         };
         let spool = SpoolWriter::new(file);
         match spool_body(
             (&key, limit),
             (response, spool),
-            (exact, &upstream),
+            (exact, &upstream, deadline),
             on_written,
         )
         .await
@@ -973,6 +993,7 @@ struct RawUpstream<'a> {
     path: &'a str,
     entry: &'a RepoProxyEntry,
     url: &'a reqwest::Url,
+    deadline: Instant,
 }
 
 impl AskRest for RawUpstream<'_> {
@@ -986,6 +1007,7 @@ impl AskRest for RawUpstream<'_> {
             (self.path, self.entry),
             (&reqwest::Method::GET, self.url),
             Question::Rest { range, within },
+            self.deadline,
         )
         .await
     }
@@ -995,23 +1017,23 @@ const LONGEST_SILENCE: Duration = Duration::from_secs(120);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
 struct Silence {
-    since: Instant,
+    end: Instant,
     pause: Duration,
 }
 
 impl Silence {
-    fn begin() -> Self {
+    fn begin(deadline: Instant) -> Self {
         Self {
-            since: Instant::now(),
+            end: deadline.min(Instant::now() + LONGEST_SILENCE),
             pause: Duration::from_secs(1),
         }
     }
 
     async fn time_left_after_pause(&mut self) -> Option<Duration> {
-        let end = self.since + LONGEST_SILENCE;
-        tokio::time::sleep_until(end.min(Instant::now() + self.pause)).await;
+        tokio::time::sleep_until(self.end.min(Instant::now() + self.pause)).await;
         self.pause = LONGEST_PAUSE.min(self.pause * 2);
-        end.checked_duration_since(Instant::now())
+        self.end
+            .checked_duration_since(Instant::now())
             .filter(|left| !left.is_zero())
     }
 }
@@ -1019,14 +1041,14 @@ impl Silence {
 async fn spool_body(
     (key, limit): (&str, u64),
     (mut response, mut spool): (reqwest::Response, SpoolWriter),
-    (exact, upstream): (Option<ExactFile>, &impl AskRest),
+    (exact, upstream, deadline): (Option<ExactFile>, &impl AskRest, Instant),
     on_written: impl Fn(u64),
 ) -> Result<String, Refusal> {
-    let mut silence = Silence::begin();
+    let mut silence = Silence::begin(deadline);
     loop {
         let ended = spool
             .write(response, limit, |written| {
-                silence = Silence::begin();
+                silence = Silence::begin(deadline);
                 on_written(written);
             })
             .await;
@@ -1074,7 +1096,7 @@ async fn rest_of(
         }
     }
     Err(ProxyError::Network(format!(
-        "no new byte for {LONGEST_SILENCE:?}"
+        "no new byte for {LONGEST_SILENCE:?}, or the download passed raw.proxy_timeout"
     )))
 }
 
@@ -1206,7 +1228,7 @@ async fn spool_response(
     share: RawSpool,
     rest: Option<Rest>,
 ) -> Response {
-    let stall = Duration::from_secs(state.config.raw.proxy_timeout + 30) + LONGEST_SILENCE;
+    let stall = longest_fill_wait(&state.config.raw);
     let mut builder = axum::http::Response::builder()
         .header(header::CONTENT_TYPE, guess_content_type(key))
         .header(header::ACCEPT_RANGES, "bytes")
@@ -1959,6 +1981,7 @@ async fn checked_head(
         (path, entry),
         (&reqwest::Method::HEAD, &url),
         Question::Check(condition),
+        fill_deadline(&state.config.raw),
     )
     .await
     {
@@ -1986,6 +2009,7 @@ async fn upstream_head(
         (path, entry),
         (&reqwest::Method::HEAD, &url),
         Question::First,
+        fill_deadline(&state.config.raw),
     )
     .await
     {
@@ -4294,6 +4318,7 @@ mod continued_fill_tests {
         started: Instant,
         answers: Mutex<VecDeque<Result<reqwest::Response, ProxyError>>>,
         asked: Mutex<Vec<(String, u64)>>,
+        given: Mutex<Vec<Duration>>,
     }
 
     impl Scripted {
@@ -4302,6 +4327,7 @@ mod continued_fill_tests {
                 started: Instant::now(),
                 answers: Mutex::new(answers.into_iter().collect()),
                 asked: Mutex::new(Vec::new()),
+                given: Mutex::new(Vec::new()),
             }
         }
 
@@ -4314,10 +4340,11 @@ mod continued_fill_tests {
         async fn ask_rest(
             &self,
             range: &str,
-            _within: Duration,
+            within: Duration,
         ) -> Result<reqwest::Response, ProxyError> {
             let at = self.started.elapsed().as_secs();
             self.asked.lock().push((range.to_string(), at));
+            self.given.lock().push(within);
             self.answers.lock().pop_front().unwrap_or_else(away)
         }
     }
@@ -4351,6 +4378,19 @@ mod continued_fill_tests {
     }
 
     async fn filled(exact: bool, upstream: &Scripted) -> (Result<String, Refusal>, Vec<u8>) {
+        filled_by(
+            upstream.started + Duration::from_secs(3600),
+            exact,
+            upstream,
+        )
+        .await
+    }
+
+    async fn filled_by(
+        deadline: Instant,
+        exact: bool,
+        upstream: &Scripted,
+    ) -> (Result<String, Refusal>, Vec<u8>) {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("spool");
         let spool = SpoolWriter::new(tokio::fs::File::create(&path).await.unwrap());
@@ -4362,7 +4402,7 @@ mod continued_fill_tests {
         let sha256 = spool_body(
             ("raw/up/f", 1024),
             (first, spool),
-            (exact, upstream),
+            (exact, upstream, deadline),
             |_| {},
         )
         .await;
@@ -4417,6 +4457,17 @@ mod continued_fill_tests {
         let one_byte = Scripted::new(answers);
         assert!(filled(true, &one_byte).await.0.is_err());
         assert_eq!(one_byte.started.elapsed(), Duration::from_secs(91 + 120));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fill_ends_at_its_deadline_and_each_ask_gets_the_time_that_remains() {
+        let gone = Scripted::new([]);
+        let deadline = gone.started + Duration::from_secs(10);
+
+        assert!(filled_by(deadline, true, &gone).await.0.is_err());
+
+        assert_eq!(gone.started.elapsed(), Duration::from_secs(10));
+        assert_eq!(*gone.given.lock(), [9, 7, 3].map(Duration::from_secs));
     }
 
     #[tokio::test(start_paused = true)]
@@ -4742,6 +4793,89 @@ mod proxy_tests {
             assert!(ctx.state.storage.stat("raw/up/cold.bin").await.is_none());
             assert_eq!(requests.lock().len(), asked, "{validator}");
         }
+    }
+
+    async fn failed_fill_asked_for(upstream: Router, proxy_timeout: u64) -> Vec<Option<String>> {
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let asked = ranges.clone();
+        let upstream = upstream.layer(axum::middleware::map_request(
+            move |request: axum::extract::Request| {
+                let range = request.headers().get(header::RANGE);
+                asked
+                    .lock()
+                    .push(range.map(|v| v.to_str().unwrap().to_string()));
+                std::future::ready(request)
+            },
+        ));
+        let ctx = proxied(&serve_upstream(upstream).await, |cfg| {
+            cfg.raw.proxy_timeout = proxy_timeout;
+        });
+
+        let resp = send(&ctx.app, Method::GET, "/raw/up/cold.bin", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.into_body().collect().await.is_err());
+        assert_eq!(temp_files_after_fills(&ctx).await, 0);
+        assert!(ctx.state.storage.stat("raw/up/cold.bin").await.is_none());
+        let ranges = ranges.lock().clone();
+        ranges
+    }
+
+    fn slow_part(
+        (status, length): (StatusCode, usize),
+        first: &'static [u8],
+        then: impl std::future::Future<Output = std::io::Result<&'static [u8]>> + Send + 'static,
+    ) -> Response<Body> {
+        let body = futures::stream::once(async move { Ok(first) });
+        Response::builder()
+            .status(status)
+            .header(header::ETAG, "\"v1\"")
+            .header(header::CONTENT_LENGTH, length)
+            .header(header::CONTENT_RANGE, "bytes 4-9/10")
+            .body(Body::from_stream(body.chain(futures::stream::once(then))))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_fill_cut_by_the_proxy_timeout_is_not_continued() {
+        let stalled =
+            get(|| async { slow_part((StatusCode::OK, 10), b"0123", std::future::pending()) });
+        let asked = failed_fill_asked_for(Router::new().route("/{*rest}", stalled), 1).await;
+        assert_eq!(asked, [None]);
+    }
+
+    #[tokio::test]
+    async fn an_upstream_silent_for_the_whole_proxy_timeout_is_not_asked_again() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let silent = get(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>()
+        });
+        let upstream = serve_upstream(Router::new().route("/{*rest}", silent)).await;
+        let ctx = proxied(&upstream, |cfg| cfg.raw.proxy_timeout = 1);
+
+        let resp = send(&ctx.app, Method::GET, "/raw/up/cold.bin", "").await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_continued_part_gets_only_what_is_left_of_the_proxy_timeout() {
+        let broken_then_slow = get(|headers: axum::http::HeaderMap| async move {
+            match headers.get(header::RANGE) {
+                None => slow_part((StatusCode::OK, 10), b"0123", async {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    Err(std::io::Error::other("broke off"))
+                }),
+                Some(_) => slow_part((StatusCode::PARTIAL_CONTENT, 6), b"45", async {
+                    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+                    Ok(&b"6789"[..])
+                }),
+            }
+        });
+        let upstream = Router::new().route("/{*rest}", broken_then_slow);
+        let asked = failed_fill_asked_for(upstream, 3).await;
+        assert_eq!(asked, [None, Some("bytes=4-".to_string())]);
     }
 
     #[tokio::test]

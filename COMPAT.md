@@ -265,14 +265,17 @@ second `GET` is the same file from storage.
 - `raw.max_file_size` applies: an upstream file that declares a larger length is answered 413. A
   body with no declared length is stopped when it passes the limit: a streamed response fails, a
   whole download is answered 413. In both cases nothing is stored.
-- `raw.proxy_timeout` (seconds, default 120, `NORA_RAW_PROXY_TIMEOUT`) bounds each upstream
-  request, body included.
+- `raw.proxy_timeout` (seconds, default 120, `NORA_RAW_PROXY_TIMEOUT`) bounds the whole download
+  of a file: the first request and its retry, the body, and each continued part with the pauses
+  before it. A download that passes it is not continued: it fails its response and stores nothing,
+  and the next request starts at the first byte. A large file from a slow upstream needs a larger
+  value. It bounds a `HEAD` to the upstream with its retry in the same way.
 - A download that breaks off mid-body goes on from its last byte when the first answer had a strong
   `ETag` and a declared length: NORA asks for `Range: bytes=N-` after 1 s, 2 s, 4 s, up to 30 s, and
   takes only a `206` with the same `ETag` and length. A network error, a timeout, 5xx, 429 or an open
-  circuit breaker is asked again until no new byte came for 120 s. With each other answer, or without
-  such an `ETag` and length, the download fails its response, stores nothing, and the next request
-  downloads again; a large file from such an upstream needs a larger `raw.proxy_timeout`.
+  circuit breaker is asked again until no new byte came for 120 s or `raw.proxy_timeout` passed,
+  whichever is first. With each other answer, or without such an `ETag` and length, the download
+  fails its response, stores nothing, and the next request downloads again.
 - `raw.revalidate_timeout` (seconds, default 5, `NORA_RAW_REVALIDATE_TIMEOUT`, never longer than
   `raw.proxy_timeout`) bounds the time a check of a stored file of a `revalidate = true` prefix
   (`GET` or `HEAD`) waits for the upstream headers; when they have not come by then, the check
