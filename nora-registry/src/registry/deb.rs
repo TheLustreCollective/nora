@@ -1249,7 +1249,9 @@ async fn proxied_get(
         ProxiedFile::InRelease => match file.served_metadata(state.config.deb.metadata_ttl).await {
             Ok(served) => {
                 let index = InReleaseAt { repo, path };
-                repo_pin::keep(&state.storage, "deb", &index, served, content_type(path)).await
+                let (response, _) =
+                    repo_pin::keep(&state.storage, "deb", &index, served, content_type(path)).await;
+                response
             }
             Err(response) => response,
         },

@@ -50,24 +50,39 @@ async fn is_kept(storage: &Storage, index: &impl KeptIndex, digest: &Sha256Hex) 
     matches!(storage.get(&index.key(digest)).await, Ok(body) if Sha256Hex::of(&body) == *digest)
 }
 
-pub(crate) async fn keep_copy(
+pub(crate) enum Kept {
+    New(Sha256Hex),
+    Before(Sha256Hex),
+    Failed,
+}
+
+impl Kept {
+    fn digest(&self) -> Option<&Sha256Hex> {
+        match self {
+            Self::New(digest) | Self::Before(digest) => Some(digest),
+            Self::Failed => None,
+        }
+    }
+}
+
+async fn keep_copy(
     storage: &Storage,
     registry: &'static str,
     index: &impl KeptIndex,
     body: &[u8],
-) -> Option<Sha256Hex> {
+) -> Kept {
     let digest = Sha256Hex::of(body);
     // A copy is kept once; one that no longer matches its sha256 is written again, so the pin
     // this answer names serves.
     if is_kept(storage, index, &digest).await {
-        return Some(digest);
+        return Kept::Before(digest);
     }
     let key = index.key(&digest);
     match storage.put(&key, body).await {
-        Ok(()) => Some(digest),
+        Ok(()) => Kept::New(digest),
         Err(e) => {
             tracing::error!(registry, key = %key, error = %e, "failed to keep a served index by its sha256");
-            None
+            Kept::Failed
         }
     }
 }
@@ -94,7 +109,10 @@ pub(crate) async fn keep_live(
         tracing::error!(registry, error = %e, "failed to copy the files a kept index names");
         return None;
     }
-    keep_copy(storage, registry, index, body).await
+    keep_copy(storage, registry, index, body)
+        .await
+        .digest()
+        .cloned()
 }
 
 pub(crate) fn name_pin(
@@ -116,13 +134,14 @@ pub(crate) async fn keep(
     index: &impl KeptIndex,
     served: ServedMetadata,
     content_type: &'static str,
-) -> Response {
+) -> (Response, Kept) {
     let kept = keep_copy(storage, registry, index, served.bytes()).await;
     let response = served.response(content_type);
-    match kept {
-        Some(digest) => name_pin(response, index, &digest),
+    let response = match kept.digest() {
+        Some(digest) => name_pin(response, index, digest),
         None => response,
-    }
+    };
+    (response, kept)
 }
 
 pub(crate) async fn read_kept(

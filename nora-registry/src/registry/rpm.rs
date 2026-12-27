@@ -21,7 +21,7 @@ use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::config::registry::{repo_upstream, RepoProxyEntry, RepoUpstream};
 use crate::config::{Config, UpstreamAuth};
-use crate::registry::repo_pin::{self, listed_copy, KeptIndex, RepoPath, Sha256Hex};
+use crate::registry::repo_pin::{self, listed_copy, Kept, KeptIndex, RepoPath, Sha256Hex};
 use crate::registry::transaction::{
     self, HostedRegistry, PackageRecord, StagedPackage, TransactionId,
 };
@@ -1041,14 +1041,19 @@ async fn proxied_get(
         ProxiedFile::Package => file.package(state.config.rpm.max_file_size).await,
         ProxiedFile::Repomd => match file.served_metadata(state.config.rpm.metadata_ttl).await {
             Ok(served) => {
-                repo_pin::keep(
+                let index = served.bytes().clone();
+                let (response, kept) = repo_pin::keep(
                     &state.storage,
                     "rpm",
                     &Repomd(repo),
                     served,
                     content_type(path),
                 )
-                .await
+                .await;
+                if let Kept::New(digest) = kept {
+                    spawn_fixed_name_copies(state, repo, digest, &index);
+                }
+                response
             }
             Err(response) => response,
         },
@@ -1322,6 +1327,44 @@ async fn listed_file(
     let pinned = format!("@sha256:{digest}/{path}");
     let urls = [&pinned, path].map(|path| upstream_url(entry, path));
     repo_pin::store_listed(copy, urls, sha256).await
+}
+
+fn fixed_name_files(repo: &str, index: &[u8]) -> Result<Vec<(String, Sha256Hex)>, UnservablePin> {
+    Ok(pinned_repodata(index)?
+        .into_iter()
+        .filter_map(|(path, sha256)| Some((path, sha256?)))
+        .filter(|(path, sha256)| {
+            repodata_copy_key(repo, path, sha256).starts_with(&sidecar_prefix(repo))
+        })
+        .collect())
+}
+
+/// An upstream with fixed index file names replaces them at its next publish, so the copies of a
+/// new state are made at once and not at the first read of its pin.
+fn spawn_fixed_name_copies(state: &AppState, repo: &str, digest: Sha256Hex, index: &[u8]) {
+    let files = match fixed_name_files(repo, index) {
+        Ok(files) if files.is_empty() => return,
+        Ok(files) => files,
+        Err(why) => {
+            tracing::debug!(repo = %repo, digest = %digest, reason = %why, "rpm: a new repomd.xml cannot be served as a pin, no file of it is copied");
+            return;
+        }
+    };
+    let (task_state, repo) = (state.clone(), repo.to_string());
+    state.cache_writes.spawn("rpm", async move {
+        let state = &task_state;
+        let Some(entry) = &repo_upstream(&state.config.rpm.proxies, &repo) else {
+            return;
+        };
+        for (path, sha256) in &files {
+            let Some(live) = proxy_file(state, &repo, entry, path) else {
+                continue;
+            };
+            if listed_file(live, &repo, entry, &digest, path, sha256).await.is_err() {
+                tracing::debug!(repo = %repo, digest = %digest, path = %path, "rpm: no copy of a file of a new state, the first pinned read tries again");
+            }
+        }
+    });
 }
 
 async fn pinned_repodata_get(
@@ -3549,7 +3592,7 @@ mod repodata_proxy_tests {
         (ctx, counts)
     }
 
-    async fn serving(up: &MockServer, file: &str, body: &[u8], asked: u64) {
+    async fn serving(up: &MockServer, file: &str, body: &[u8], asked: impl Into<wiremock::Times>) {
         Mock::given(method("GET"))
             .and(path(format!("/{file}")))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(body.to_vec()))
@@ -4288,7 +4331,7 @@ mod repodata_proxy_tests {
         serving(&up, REPOMD, &v1, 1).await;
         serving(&up, FIXED, b"primary v1", 1).await;
         let (ctx, _) = context(&up, |_| {});
-        assert_eq!(get(&ctx, REPOMD).await, (StatusCode::OK, v1.clone()));
+        get_live(&ctx, &v1).await;
         assert_eq!(
             get(&ctx, &pinned(&v1, REPOMD)).await,
             (StatusCode::OK, v1.clone())
@@ -4297,8 +4340,8 @@ mod repodata_proxy_tests {
         up.reset().await;
         let v2 = listing(&[(FIXED, b"primary v2")]);
         serving(&up, REPOMD, &v2, 1).await;
-        serving(&up, FIXED, b"primary v2", 2).await;
-        assert_eq!(get(&ctx, REPOMD).await, (StatusCode::OK, v2));
+        serving(&up, FIXED, b"primary v2", 3).await;
+        get_live(&ctx, &v2).await;
         let live = (StatusCode::OK, b"primary v2".to_vec());
         assert_eq!(get(&ctx, FIXED).await, live);
         await_stored(&ctx, &format!("rpm/fedora/{FIXED}")).await;
@@ -4532,6 +4575,118 @@ mod repodata_proxy_tests {
             );
         }
         assert_eq!(kept(&ctx, &body).await, Some(body));
+    }
+
+    async fn publishing(files: &[(&str, &[u8])]) -> (MockServer, Vec<u8>) {
+        let up = MockServer::start().await;
+        let index = listing(files);
+        serving(&up, REPOMD, &index, 1..).await;
+        (up, index)
+    }
+
+    async fn get_live(ctx: &TestContext, index: &[u8]) {
+        assert_eq!(get(ctx, REPOMD).await, (StatusCode::OK, index.to_vec()));
+        ctx.state.cache_writes.settled().await;
+    }
+
+    #[tokio::test]
+    async fn a_state_read_live_is_whole_under_its_pin_after_the_upstream_replaced_its_files() {
+        let (up, v1) = publishing(&[(FIXED, b"primary v1")]).await;
+        serving(&up, FIXED, b"primary v1", 1).await;
+        let (ctx, _) = context(&up, |_| {});
+        get_live(&ctx, &v1).await;
+
+        up.reset().await;
+        let v2 = listing(&[(FIXED, b"primary v2")]);
+        serving(&up, REPOMD, &v2, 1).await;
+        serving(&up, FIXED, b"primary v2", 1..).await;
+        get_live(&ctx, &v2).await;
+        assert_eq!(
+            get(&ctx, FIXED).await,
+            (StatusCode::OK, b"primary v2".to_vec())
+        );
+        ctx.state.cache_writes.settled().await;
+
+        up.reset().await;
+        for (index, primary) in [(&v1, b"primary v1"), (&v2, b"primary v2")] {
+            assert_eq!(
+                get(&ctx, &pinned(index, REPOMD)).await,
+                (StatusCode::OK, index.clone())
+            );
+            assert_eq!(
+                get(&ctx, &pinned(index, FIXED)).await,
+                (StatusCode::OK, primary.to_vec())
+            );
+        }
+        assert!(up.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_second_live_read_of_a_state_asks_for_no_file_the_first_could_not_copy() {
+        let (up, index) = publishing(&[(FIXED, b"primary v1")]).await;
+        serving(&up, FIXED, b"primary v2", 1).await;
+        let (ctx, _) = context(&up, |_| {});
+
+        for _ in 0..2 {
+            get_live(&ctx, &index).await;
+        }
+        assert_eq!(copies(&ctx).await, [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_live_read_copies_no_file_named_by_its_sha256() {
+        let hashed = format!("repodata/{}-filelists.xml.gz", digest(b"filelists"));
+        let (up, index) = publishing(&[
+            (&hashed, b"filelists"),
+            (PRIMARY, b"primary"),
+            (FIXED, b"fixed"),
+        ])
+        .await;
+        serving(&up, &hashed, b"filelists", 0).await;
+        serving(&up, PRIMARY, b"primary", 1).await;
+        serving(&up, FIXED, b"fixed", 1).await;
+        let (ctx, _) = context(&up, |_| {});
+
+        get_live(&ctx, &index).await;
+        let mut expected = [copy_key(b"primary"), copy_key(b"fixed")];
+        expected.sort();
+        let mut copied = copies(&ctx).await;
+        copied.sort();
+        assert_eq!(copied, expected);
+    }
+
+    #[tokio::test]
+    async fn a_failed_copy_leaves_the_live_answer_and_the_pinned_read_tries_again() {
+        let (up, index) = publishing(&[(FIXED, b"primary v1")]).await;
+        let (ctx, _) = context(&up, |_| {});
+
+        let resp = send(&ctx.app, Method::GET, "/rpm/fedora/repodata/repomd.xml", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let pin = format!("/rpm/fedora/{}", pinned(&index, REPOMD));
+        assert_eq!(location(&resp), Some(pin));
+        assert_eq!(&body_bytes(resp).await[..], &index[..]);
+        ctx.state.cache_writes.settled().await;
+        assert_eq!(copies(&ctx).await, [""; 0]);
+
+        let file = pinned(&index, FIXED);
+        assert_eq!(get(&ctx, &file).await.0, StatusCode::BAD_GATEWAY);
+        serving(&up, FIXED, b"primary v1", 1).await;
+        assert_eq!(
+            get(&ctx, &file).await,
+            (StatusCode::OK, b"primary v1".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_live_index_no_pin_can_serve_copies_no_file() {
+        let (up, index) =
+            publishing(&[(FIXED, b"primary"), ("Packages/a-1.0-1.x86_64.rpm", b"rpm")]).await;
+        serving(&up, FIXED, b"primary", 0).await;
+        let (ctx, _) = context(&up, |_| {});
+
+        get_live(&ctx, &index).await;
+        assert_eq!(kept(&ctx, &index).await, Some(index));
+        assert_eq!(copies(&ctx).await, [""; 0]);
     }
 
     #[tokio::test]

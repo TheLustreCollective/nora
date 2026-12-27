@@ -546,8 +546,11 @@ For a proxied repo, a `repodata/` file that the pinned index lists with a `sha25
 served with the listed bytes, never others, and with
 `Cache-Control: max-age=31536000, immutable`: from the copy NORA keeps by that sha256, else from
 the stored current file when it still matches, else from the upstream at the same pinned path
-(`{upstream}/@sha256:{digest}/…`), else from the upstream at the plain path. So a pin stays whole
-when the upstream uses fixed names such as `repodata/primary.xml.gz` and replaces the file. When
+(`{upstream}/@sha256:{digest}/…`), else from the upstream at the plain path. When a `GET` of the
+current `repomd.xml` gives a state that NORA had not kept, NORA makes the copies of its listed
+files with a fixed name, such as `repodata/primary.xml.gz`, in the background directly after the
+answer. So a pin stays whole when the upstream replaces such a file later. A listed file whose name
+starts with its own sha256 is not replaced in place, and the first read of the pin fetches it. When
 no source has the listed bytes, the answer is `502`, nothing is stored, and the current file
 stays as it is. A `repodata/` path under a pin whose index NORA does not have and cannot get has
 the answer of that index (`404` or another failure), not the current file.
@@ -562,9 +565,11 @@ index does not list, and a file it lists only with a checksum of another type.
 - A repodata file without a sha256 name that is listed only with a checksum of another type (such
   as `sha512`) resolves to the current copy.
 - A package that was never pulled before the upstream removed it is `404`.
-- A pin holds what NORA has stored. The files a pinned index names are fetched on the first
-  request for it, so ask for the pinned index soon after NORA served it: a file the upstream
-  has since removed and NORA never stored is `502`.
+- A pin holds what NORA has stored. A file with a fixed name that the upstream replaced between the
+  live answer and the end of its background copy is `502`. A copy that failed is not tried again by
+  a later live read, only by the first read of the pin. The other files a pinned index names are
+  fetched on the first request for it, so ask for the pinned index soon after NORA served it: a file
+  the upstream has since removed and NORA never stored is `502`.
 - Nothing is pruned: kept `repomd.xml` copies, the copies of the files they list and old
   repodata files stay in storage (#1412).
   A rebuild of a hosted repo prunes no repodata file that a kept `repomd.xml` names.
