@@ -565,13 +565,25 @@ no source has the listed bytes, the answer is `502`, nothing is stored, and the 
 stays as it is. A `repodata/` path under a pin whose index NORA does not have and cannot get has
 the answer of that index (`404` or another failure), not the current file.
 
+`GET /rpm/{repo}/@sha256:{digest}/repodata/repomd.xml.asc` is the detached signature of the kept
+`repomd.xml`, for `repo_gpgcheck=1` with a pin, with `Cache-Control: max-age=31536000, immutable`.
+`HEAD` does the same work and answers without the body.
+
+- Hosted repo: each index rebuild writes the signature of the state it makes. NORA signs nothing at
+  a request. The answer is `404` with no signer, for a state that no client read, and for a state
+  that an older NORA built: the next publish, delete or reindex makes a state with a signature.
+- Proxied repo: NORA asks the upstream at the same pinned path, only when it has the kept
+  `repomd.xml`, so a client gets that index first. It keeps an armored detached signature and serves
+  it from the store after that. Any other answer is `404` and is not kept: an upstream that is not a
+  NORA has no such path. NORA does not check the signature against a key; the client does.
+- A pin keeps the signature of its time. After a new signing key, `repodata/repomd.xml.key` is the
+  new key, so a client needs the old public key for an old pin.
+
 Every other path under the pin is the answer of the same path without it: a package, a file the
 index does not list, and a file it lists only with a checksum of another type.
 `HEAD` of the pinned index reads or fetches the index as `GET` does, but not the files it names.
 `HEAD` of a listed file answers from the store and does not fetch the file. Limits:
 
-- No signature is kept by digest: `repodata/repomd.xml.asc` under a pin is `404`, so
-  `repo_gpgcheck` cannot be used with a pin.
 - A repodata file without a sha256 name that is listed only with a checksum of another type (such
   as `sha512`) resolves to the current copy.
 - A package that was never pulled before the upstream removed it is `404`.
@@ -580,14 +592,16 @@ index does not list, and a file it lists only with a checksum of another type.
   a later live read, only by the first read of the pin. The other files a pinned index names are
   fetched on the first request for it, so ask for the pinned index soon after NORA served it: a file
   the upstream has since removed and NORA never stored is `502`.
-- Nothing is pruned: kept `repomd.xml` copies, the copies of the files they list and old
-  repodata files stay in storage (#1412).
+- Nothing is pruned: kept `repomd.xml` copies, their signatures, the copies of the files they list
+  and old repodata files stay in storage (#1412). A signed hosted repo keeps one signature for each
+  rebuild, also for a state that no client read.
   A rebuild of a hosted repo prunes no repodata file that a kept `repomd.xml` names.
 - Hosted repo: a pin holds the index and the repodata files it names, not the packages. A
   package is the current one: a package deleted or replaced since is `404` or the new bytes.
 - Hosted repo: a state is kept when a client reads its `repomd.xml` with `GET`. A state that
   nobody read has no pin. The first read of a state waits for a publish of the repo in progress.
-- Hosted repo: a retention rule with `remove_empty = true` removes the pins with the repo.
+- Hosted repo: a retention rule with `remove_empty = true` removes the pins and their signatures
+  with the repo.
 - An upload or a delete whose path starts with `@sha256:` is `400`.
 
 Package transactions. Each upload rebuilds the index, so a client can read a repo that has only a
