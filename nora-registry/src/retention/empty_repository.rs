@@ -395,6 +395,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_signature_of_a_pinned_rpm_index_goes_with_its_kept_index() {
+        let ctx = create_test_context();
+        Layout::Rpm.upload(&ctx, REPO, "1.0").await;
+        let pin = Layout::Rpm.read_index(&ctx, REPO).await;
+        let signature = format!("{pin}.asc");
+        Layout::Rpm.delete(&ctx, REPO, "1.0").await;
+        assert_eq!(status(&ctx, &signature).await, StatusCode::OK);
+
+        let result = retain(&ctx, hosted(&[Layout::Rpm.rule(None)], false)).await;
+
+        assert_eq!(result.empty_repositories, [Layout::Rpm.name(REPO)]);
+        assert_eq!(Layout::Rpm.keys(&ctx, REPO).await, [""; 0]);
+        assert_eq!(status(&ctx, &signature).await, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn an_emptied_repository_stays_when_the_rule_does_not_say_remove_empty() {
         for layout in LAYOUTS {
             let ctx = create_test_context();

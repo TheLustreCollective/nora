@@ -142,7 +142,7 @@ impl ProxiedFile {
 enum RepoRequest<'a> {
     Live(&'a str),
     PinnedIndex(Sha256Hex),
-    PinnedSignature,
+    PinnedSignature(Sha256Hex),
     PinnedRepodata(Sha256Hex, &'a str),
 }
 
@@ -151,7 +151,7 @@ impl<'a> RepoRequest<'a> {
         Some(match RepoPath::parse(path)? {
             RepoPath::Live(path) => Self::Live(path),
             RepoPath::Pinned(digest, REPOMD) => Self::PinnedIndex(digest),
-            RepoPath::Pinned(_, REPOMD_SIGNATURE) => Self::PinnedSignature,
+            RepoPath::Pinned(digest, REPOMD_SIGNATURE) => Self::PinnedSignature(digest),
             RepoPath::Pinned(digest, rest) if is_repodata_file(rest) => {
                 Self::PinnedRepodata(digest, rest)
             }
@@ -169,6 +169,12 @@ fn is_repodata_file(path: &str) -> bool {
 }
 
 struct Repomd<'a>(&'a str);
+
+impl Repomd<'_> {
+    fn signature_key(&self, digest: &Sha256Hex) -> String {
+        format!("{}.asc", self.key(digest))
+    }
+}
 
 impl KeptIndex for Repomd<'_> {
     fn key(&self, digest: &Sha256Hex) -> String {
@@ -802,6 +808,18 @@ pub(crate) async fn regenerate_repodata(
     // repomd.xml last — it references the files above, so a reader never sees
     // a repomd pointing at data that has not been written yet.
     let repomd = generate_repomd_xml(&built, revision);
+    let signature = signer
+        .map(|signer| signer.sign_detached(repomd.as_bytes()))
+        .transpose()?;
+    // The signature a pin of this state serves. Only a rebuild writes it: a request would sign
+    // whatever index is kept, and a repo that was a proxy has kept indexes of its upstream.
+    if let Some(asc) = &signature {
+        let key = Repomd(repo).signature_key(&Sha256Hex::of(repomd.as_bytes()));
+        storage
+            .put(&key, asc.as_bytes())
+            .await
+            .map_err(|e| format!("write {key}: {e}"))?;
+    }
     storage
         .put(&repomd_key(repo), repomd.as_bytes())
         .await
@@ -815,9 +833,8 @@ pub(crate) async fn regenerate_repodata(
     // claims to be signed must never publish an unsigned or stale-signed
     // repomd (#128).
     let asc_key = format!("{}.asc", repomd_key(repo));
-    match signer {
-        Some(signer) => {
-            let asc = signer.sign_detached(repomd.as_bytes())?;
+    match signature {
+        Some(asc) => {
             storage
                 .put(&asc_key, asc.as_bytes())
                 .await
@@ -867,7 +884,12 @@ pub(crate) async fn regenerate_repodata(
 }
 
 async fn kept_repodata(storage: &crate::Storage, repo: &str) -> Result<Vec<String>, String> {
-    let kept = super::read_keyed_blobs_as_read(storage, &format!("rpm/{repo}/{META_DIR}/repomd/"))
+    let prefix = format!("rpm/{repo}/{META_DIR}/repomd/");
+    let mut keys = super::keys_as_read(storage, &prefix)
+        .await
+        .map_err(|e| format!("list {prefix}: {}", e.operator_detail()))?;
+    keys.retain(|key| key.ends_with(".xml"));
+    let kept = super::read_blobs(storage, keys)
         .await
         .map_err(|(key, e)| format!("read {key}: {e}"))?;
     Ok(kept
@@ -1429,6 +1451,35 @@ async fn hosted_pinned_index(
     Ok(body)
 }
 
+async fn kept_signature(
+    state: &AppState,
+    repo: &str,
+    digest: &Sha256Hex,
+) -> Result<Option<Bytes>, Response> {
+    let key = Repomd(repo).signature_key(digest);
+    match state.storage.get(&key).await {
+        Ok(signature) => Ok(Some(signature)),
+        Err(crate::storage::StorageError::NotFound) => Ok(None),
+        Err(e) => {
+            tracing::error!(error = %e, key = %key, "rpm: failed to read the signature of a kept index");
+            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+    }
+}
+
+async fn hosted_pinned_signature(
+    state: &AppState,
+    repo: &str,
+    digest: &Sha256Hex,
+) -> Result<Bytes, Response> {
+    let index = repo_pin::read_kept(&state.storage, "rpm", &Repomd(repo), digest).await?;
+    let signature = kept_signature(state, repo, digest).await?;
+    match (&state.signer, index, signature) {
+        (Some(_), Some(_), Some(signature)) => Ok(signature),
+        _ => Err(StatusCode::NOT_FOUND.into_response()),
+    }
+}
+
 async fn download(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -1446,7 +1497,7 @@ async fn download(
                     Err(response) => response,
                 }
             }
-            Some(RepoRequest::PinnedSignature) => StatusCode::NOT_FOUND.into_response(),
+            Some(RepoRequest::PinnedSignature(_)) => StatusCode::NOT_FOUND.into_response(),
             Some(RepoRequest::PinnedRepodata(digest, path)) => {
                 match pinned_repodata_get(&state, &repo, entry, &digest, path).await {
                     Ok(response) | Err(response) => response,
@@ -1463,7 +1514,12 @@ async fn download(
                 Err(response) => response,
             };
         }
-        Some(RepoRequest::PinnedSignature) => return StatusCode::NOT_FOUND.into_response(),
+        Some(RepoRequest::PinnedSignature(digest)) => {
+            return match hosted_pinned_signature(&state, &repo, &digest).await {
+                Ok(body) => repo_pin::immutable_response(content_type(REPOMD_SIGNATURE), body),
+                Err(response) => response,
+            };
+        }
         None => return StatusCode::BAD_REQUEST.into_response(),
     };
     if path == format!("{REPODATA}/repomd.xml.key") {
@@ -1588,7 +1644,13 @@ async fn check_exists(
             };
             return repo_pin::head_index(index, content_type(REPOMD));
         }
-        Some(RepoRequest::PinnedSignature) => return StatusCode::NOT_FOUND.into_response(),
+        Some(RepoRequest::PinnedSignature(digest)) => {
+            let signature = match upstream {
+                Some(_) => Err(StatusCode::NOT_FOUND.into_response()),
+                None => hosted_pinned_signature(&state, &repo, &digest).await,
+            };
+            return repo_pin::head_index(signature, content_type(REPOMD_SIGNATURE));
+        }
         Some(RepoRequest::PinnedRepodata(digest, path)) => match upstream {
             Some(entry) => match pinned_repodata_head(&state, &repo, entry, &digest, path).await {
                 Ok(Some(response)) | Err(response) => return response,
@@ -4260,7 +4322,7 @@ mod repodata_proxy_tests {
     }
 
     #[tokio::test]
-    async fn the_pinned_signature_is_404() {
+    async fn the_pinned_signature_of_a_proxied_repo_is_404() {
         let up = asking_nothing().await;
         let (ctx, _) = context(&up, |_| {});
         let body = index(&[]);
@@ -4867,7 +4929,7 @@ mod repodata_proxy_tests {
     }
 
     #[tokio::test]
-    async fn a_hosted_pin_that_is_malformed_is_400_its_signature_404_and_a_bad_copy_500() {
+    async fn a_hosted_pin_that_is_malformed_is_400_and_a_bad_copy_500_as_its_signature() {
         let (ctx, _) = context(&asking_nothing().await, |_| {});
         upload(&ctx, "a").await;
         let body = index(&[]);
@@ -4884,7 +4946,7 @@ mod repodata_proxy_tests {
             ),
             (
                 pinned(&body, "repodata/repomd.xml.asc"),
-                StatusCode::NOT_FOUND,
+                StatusCode::INTERNAL_SERVER_ERROR,
             ),
             (pinned(&body, REPOMD), StatusCode::INTERNAL_SERVER_ERROR),
         ] {
@@ -4897,6 +4959,97 @@ mod repodata_proxy_tests {
                 );
             }
         }
+    }
+
+    fn verifies(ctx: &TestContext, signature: &[u8], index: &[u8]) -> bool {
+        use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey};
+        let key = ctx.state.signer.as_ref().unwrap().public_key_armored();
+        let (key, _) = SignedPublicKey::from_armor_single(key.as_bytes()).unwrap();
+        let (signature, _) = DetachedSignature::from_armor_single(signature).unwrap();
+        signature.verify(&key, index).is_ok()
+    }
+
+    async fn assert_404(ctx: &TestContext, file: &str) {
+        for method in [Method::GET, Method::HEAD] {
+            assert_eq!(
+                send(&ctx.app, method, file, "").await.status(),
+                StatusCode::NOT_FOUND,
+                "{file}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn each_hosted_pin_serves_a_signature_of_its_own_index_after_a_rebuild() {
+        let (ctx, _) = context(&asking_nothing().await, |_| {});
+        upload(&ctx, "a").await;
+        let (v1, first) = live(&ctx).await;
+        upload(&ctx, "b").await;
+        let (v2, second) = live(&ctx).await;
+
+        for (pin, index, other) in [(first, &v1, &v2), (second, &v2, &v1)] {
+            let file = format!("{}.asc", pin.unwrap());
+            let resp = send(&ctx.app, Method::GET, &file, "").await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let headers = resp.headers().clone();
+            assert_eq!(headers["content-type"], "application/octet-stream");
+            assert_eq!(headers["cache-control"], "max-age=31536000, immutable");
+            let signature = body_bytes(resp).await;
+            assert!(verifies(&ctx, &signature, index));
+            assert!(!verifies(&ctx, &signature, other));
+
+            let head = send(&ctx.app, Method::HEAD, &file, "").await;
+            assert_eq!(head.status(), StatusCode::OK);
+            assert_eq!(head.headers()["content-type"], "application/octet-stream");
+            assert_eq!(
+                head.headers()["content-length"],
+                signature.len().to_string()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_kept_index_no_rebuild_signed_has_no_signature_and_gets_none_from_a_request() {
+        let (ctx, _) = context(&asking_nothing().await, |_| {});
+        upload(&ctx, "a").await;
+        let foreign = index(&[]);
+        ctx.state
+            .storage
+            .put(&hosted_kept_key(&foreign), &foreign)
+            .await
+            .unwrap();
+
+        let file = pinned(&foreign, "repodata/repomd.xml.asc");
+        assert_404(&ctx, &format!("/rpm/hosted/{file}")).await;
+        let key = format!("{}.asc", hosted_kept_key(&foreign));
+        assert!(ctx.state.storage.stat(&key).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_signed_state_no_client_read_has_no_pinned_signature() {
+        let (ctx, _) = context(&asking_nothing().await, |_| {});
+        upload(&ctx, "a").await;
+        let key = "rpm/hosted/repodata/repomd.xml";
+        let unread = ctx.state.storage.get(key).await.unwrap();
+        let signature = format!("{}.asc", hosted_kept_key(&unread));
+        assert!(ctx.state.storage.stat(&signature).await.is_some());
+
+        let file = pinned(&unread, "repodata/repomd.xml.asc");
+        assert_404(&ctx, &format!("/rpm/hosted/{file}")).await;
+    }
+
+    #[tokio::test]
+    async fn a_hosted_pin_has_no_signature_with_no_signer() {
+        let (ctx, _) = context(&asking_nothing().await, |cfg| cfg.signing.enabled = false);
+        upload(&ctx, "a").await;
+        let (index, pin) = live(&ctx).await;
+        let file = format!("{}.asc", pin.unwrap());
+        assert_404(&ctx, &file).await;
+        let key = format!("{}.asc", hosted_kept_key(&index));
+        assert!(ctx.state.storage.stat(&key).await.is_none());
+
+        ctx.state.storage.put(&key, b"signed before").await.unwrap();
+        assert_404(&ctx, &file).await;
     }
 
     #[tokio::test]
@@ -5022,7 +5175,10 @@ mod repodata_proxy_tests {
             .unwrap()
             .iter()
             .all(|k| !k.ends_with(".json")));
-        assert_pin_serves(&ctx, &pin.unwrap(), &v1).await;
+        let pin = pin.unwrap();
+        assert_pin_serves(&ctx, &pin, &v1).await;
+        let resp = send(&ctx.app, Method::GET, &format!("{pin}.asc"), "").await;
+        assert!(verifies(&ctx, &body_bytes(resp).await, &v1));
     }
 
     const HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
