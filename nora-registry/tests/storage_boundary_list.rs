@@ -11,6 +11,7 @@ const READS: &[&str] = &[
     "get",
     "get_pinned",
     "get_verified",
+    "get_versioned",
     "get_reader",
     "get_range",
     "list",
@@ -24,7 +25,7 @@ const READS: &[&str] = &[
     "backend_name",
     "pin",
     "recorded",
-    "conditional_create",
+    "conditional_write",
 ];
 
 fn is_test_only(attrs: &[syn::Attribute]) -> bool {
