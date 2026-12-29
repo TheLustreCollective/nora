@@ -64,9 +64,17 @@ impl SpoolFile {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct BodyLimits {
+    pub(crate) size: u64,
+    /// The longest wait for the next bytes of the body; `None` waits as long as the request may
+    /// take.
+    pub(crate) idle: Option<Duration>,
+}
+
 pub(crate) enum Unspooled {
     TooLarge,
-    Upstream(reqwest::Error),
+    Upstream(String),
     Disk(std::io::Error),
 }
 
@@ -74,6 +82,21 @@ pub(crate) struct SpoolWriter {
     file: tokio::fs::File,
     hasher: sha2::Sha256,
     written: u64,
+}
+
+async fn next_chunk(
+    response: &mut reqwest::Response,
+    idle: Option<Duration>,
+) -> Result<Option<Bytes>, Unspooled> {
+    let chunk = response.chunk();
+    let chunk = match idle {
+        // CANCEL-SAFETY: a timeout ends the read of this response; the caller drops it.
+        Some(idle) => tokio::time::timeout(idle, chunk)
+            .await
+            .map_err(|_| Unspooled::Upstream(format!("no byte for {idle:?}")))?,
+        None => chunk.await,
+    };
+    chunk.map_err(|e| Unspooled::Upstream(e.to_string()))
 }
 
 impl SpoolWriter {
@@ -92,12 +115,12 @@ impl SpoolWriter {
     pub(crate) async fn write(
         &mut self,
         mut response: reqwest::Response,
-        limit: u64,
+        limits: BodyLimits,
         mut on_written: impl FnMut(u64),
     ) -> Result<(), Unspooled> {
-        while let Some(chunk) = response.chunk().await.map_err(Unspooled::Upstream)? {
+        while let Some(chunk) = next_chunk(&mut response, limits.idle).await? {
             let written = self.written.saturating_add(chunk.len() as u64);
-            if written > limit {
+            if written > limits.size {
                 return Err(Unspooled::TooLarge);
             }
             self.hasher.update(&chunk);
@@ -119,10 +142,10 @@ impl SpoolWriter {
 pub(crate) async fn write_spool(
     response: reqwest::Response,
     file: tokio::fs::File,
-    limit: u64,
+    limits: BodyLimits,
 ) -> Result<String, Unspooled> {
     let mut spool = SpoolWriter::new(file);
-    spool.write(response, limit, |_| {}).await?;
+    spool.write(response, limits, |_| {}).await?;
     spool.finish().await
 }
 

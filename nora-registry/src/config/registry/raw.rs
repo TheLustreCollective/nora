@@ -21,6 +21,10 @@ pub struct RawConfig {
     /// Seconds one upstream download may take, the body included.
     #[serde(default = "default_raw_proxy_timeout")]
     pub proxy_timeout: u64,
+    /// Seconds an upstream download may go without a byte of its body before it is cut and
+    /// continued from its last byte.
+    #[serde(default = "default_raw_proxy_idle_timeout")]
+    pub proxy_idle_timeout: u64,
     /// Seconds a check of a stored file waits for the upstream headers (`proxy_timeout`, if
     /// lower) before the stored copy is served stale. A changed file's body keeps
     /// `proxy_timeout`.
@@ -44,6 +48,10 @@ fn default_raw_proxy_timeout() -> u64 {
     120
 }
 
+fn default_raw_proxy_idle_timeout() -> u64 {
+    30
+}
+
 fn default_raw_revalidate_timeout() -> u64 {
     5
 }
@@ -56,6 +64,7 @@ impl Default for RawConfig {
             cache_control: default_raw_cache_control(),
             proxies: BTreeMap::new(),
             proxy_timeout: default_raw_proxy_timeout(),
+            proxy_idle_timeout: default_raw_proxy_idle_timeout(),
             revalidate_timeout: default_raw_revalidate_timeout(),
         }
     }
@@ -77,6 +86,13 @@ impl RawConfig {
         }
         if let Ok(val) = env::var("NORA_RAW_PROXY_TIMEOUT") {
             super::super::parse_env_warn("NORA_RAW_PROXY_TIMEOUT", &val, &mut self.proxy_timeout);
+        }
+        if let Ok(val) = env::var("NORA_RAW_PROXY_IDLE_TIMEOUT") {
+            super::super::parse_env_warn(
+                "NORA_RAW_PROXY_IDLE_TIMEOUT",
+                &val,
+                &mut self.proxy_idle_timeout,
+            );
         }
         if let Ok(val) = env::var("NORA_RAW_REVALIDATE_TIMEOUT") {
             super::super::parse_env_warn(

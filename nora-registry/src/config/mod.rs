@@ -1262,6 +1262,19 @@ impl Config {
                     .to_string(),
             );
         }
+        if self.raw.proxy_idle_timeout == 0 {
+            errors.push(
+                "raw.proxy_idle_timeout must not be 0: each download would be cut at once"
+                    .to_string(),
+            );
+        }
+        if self.raw.proxy_idle_timeout > self.raw.proxy_timeout {
+            errors.push(format!(
+                "raw.proxy_idle_timeout ({} s, default 30) must not be above raw.proxy_timeout \
+                 ({} s): the whole download would end first",
+                self.raw.proxy_idle_timeout, self.raw.proxy_timeout
+            ));
+        }
 
         let keep_alive = self.server.keep_alive_timeout;
         if (1..=server::PROXY_IDLE_SECS).contains(&keep_alive) {
@@ -2760,6 +2773,27 @@ proxies = [
             errors.iter().any(|e| e.contains("raw.revalidate_timeout")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn raw_proxy_idle_timeout_default_env_and_bounds() {
+        let _lock = env_lock();
+        assert_eq!(Config::default().raw.proxy_idle_timeout, 30);
+        let mut config = Config::default();
+        std::env::set_var("NORA_RAW_PROXY_IDLE_TIMEOUT", "7");
+        let applied = config.apply_env_overrides();
+        std::env::remove_var("NORA_RAW_PROXY_IDLE_TIMEOUT");
+        applied.unwrap();
+        assert_eq!(config.raw.proxy_idle_timeout, 7);
+        for (idle, refused) in [(0, true), (1, false), (120, false), (121, true)] {
+            config.raw.proxy_idle_timeout = idle;
+            let (_, errors) = config.validate();
+            assert_eq!(
+                errors.iter().any(|e| e.contains("raw.proxy_idle_timeout")),
+                refused,
+                "{idle}: {errors:?}"
+            );
+        }
     }
 
     #[test]
