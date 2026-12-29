@@ -1542,10 +1542,13 @@ impl RepoProxyFile<'_> {
                 state.spawn_cache(self.registry, self.key, data.clone());
                 Ok(ServedMetadata::Current(data))
             }
-            Err(ProxyError::CircuitOpen(reg)) => Err(circuit_open_response(&reg)),
             Err(e) => match cached {
                 Some(data) => {
-                    tracing::warn!(registry = self.registry, url = %self.url, error = ?e, "upstream failed, serving stale cached copy");
+                    if matches!(e, ProxyError::CircuitOpen(_)) {
+                        tracing::debug!(registry = self.registry, url = %self.url, "circuit breaker open, serving stale cached copy");
+                    } else {
+                        tracing::warn!(registry = self.registry, url = %self.url, error = ?e, "upstream failed, serving stale cached copy");
+                    }
                     Ok(ServedMetadata::Stale(data))
                 }
                 None => Err(self.unfetched(e)),

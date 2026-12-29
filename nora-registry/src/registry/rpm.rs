@@ -4456,6 +4456,39 @@ mod repodata_proxy_tests {
     }
 
     #[tokio::test]
+    async fn behind_an_open_breaker_a_stored_index_is_served_stale_and_a_missing_one_is_503() {
+        let up = answering(500, 1..).await;
+        let (ctx, _) = context(&up, |cfg| {
+            cfg.circuit_breaker.enabled = true;
+            cfg.circuit_breaker.failure_threshold = 1;
+            cfg.circuit_breaker.reset_timeout = 3600;
+        });
+        assert_eq!(
+            get(&ctx, "repodata/other.xml.gz").await.0,
+            StatusCode::BAD_GATEWAY
+        );
+        up.reset().await;
+
+        for file in [REPOMD, "repodata/primary.xml.gz"] {
+            let key = format!("rpm/fedora/{file}");
+            ctx.state.storage.put(&key, b"stored").await.unwrap();
+            let resp = send(&ctx.app, Method::GET, &format!("/{key}"), "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{file}");
+            assert_eq!(resp.headers()["x-nora-stale"], "true", "{file}");
+            assert_eq!(&body_bytes(resp).await[..], b"stored", "{file}");
+            assert_eq!(
+                head(&ctx, file).await,
+                (StatusCode::OK, Some("6".to_string()))
+            );
+        }
+        let uri = "/rpm/fedora/repodata/other.xml.gz";
+        let resp = send(&ctx.app, Method::GET, uri, "").await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp.headers().contains_key("retry-after"));
+        assert!(up.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_proxied_pinned_signature_behind_an_open_breaker_is_503_and_asks_nothing() {
         let up = answering(500, 1..).await;
         let (ctx, _) = context(&up, |cfg| {

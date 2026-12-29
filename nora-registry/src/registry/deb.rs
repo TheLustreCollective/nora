@@ -3518,6 +3518,39 @@ mod inrelease_proxy_tests {
     }
 
     #[tokio::test]
+    async fn behind_an_open_breaker_a_stored_index_is_served_stale_and_a_missing_one_is_503() {
+        let up = answering(500, 1..).await;
+        let (ctx, _) = context(&up, |cfg| {
+            cfg.circuit_breaker.enabled = true;
+            cfg.circuit_breaker.failure_threshold = 1;
+            cfg.circuit_breaker.reset_timeout = 3600;
+        });
+        assert_eq!(
+            get(&ctx, "dists/bookworm/Release").await.0,
+            StatusCode::BAD_GATEWAY
+        );
+        up.reset().await;
+
+        for file in [IN_RELEASE, "dists/bookworm/Release.gpg"] {
+            let key = format!("deb/debian/{file}");
+            ctx.state.storage.put(&key, b"stored").await.unwrap();
+            let resp = send(&ctx.app, Method::GET, &format!("/{key}"), "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{file}");
+            assert_eq!(resp.headers()["x-nora-stale"], "true", "{file}");
+            assert_eq!(&body_bytes(resp).await[..], b"stored", "{file}");
+            assert_eq!(
+                head(&ctx, file).await,
+                (StatusCode::OK, Some("6".to_string()))
+            );
+        }
+        let uri = "/deb/debian/dists/bookworm/Release";
+        let resp = send(&ctx.app, Method::GET, uri, "").await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp.headers().contains_key("retry-after"));
+        assert!(up.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_flat_repo_inrelease_is_kept_for_both_request_forms() {
         let up = MockServer::start().await;
         serving(&up, "InRelease", b"Suite: flat", 2).await;
