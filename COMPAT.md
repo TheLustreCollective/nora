@@ -257,7 +257,7 @@ second `GET` is the same file from storage.
   downloaded again.
 - Redirects are followed (GitHub release assets redirect to another host); the client gets the
   file, never the `Location`. As for every upstream, a hop to an inside address that the
-  operator did not name is refused with 502 (#1379).
+  operator did not name is refused with 502 (#1379), for each read, and no stored copy is served.
 - An open-ended `Range` (`bytes=N-`) of a file that is being downloaded gets 206 from the bytes as
   they come, when the upstream declared a length and `If-Range` is absent or names its strong
   `ETag`; another `If-Range` gets the whole file with 200, and a start at or past the end gets 416.

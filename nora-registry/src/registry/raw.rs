@@ -702,22 +702,28 @@ async fn check(
             Ok((RawAnswer::Fill(share), Some(own)))
         }
         Err(e) => {
-            let checked = check_answer(state, key, &e, validators.is_some()).await;
+            let checked = check_answer(state, key, &e, validators.is_some()).await?;
             Ok((RawAnswer::Checked(checked), None))
         }
     }
 }
 
-async fn check_answer(state: &AppState, key: &str, e: &ProxyError, downloaded: bool) -> Checked {
+async fn check_answer(
+    state: &AppState,
+    key: &str,
+    e: &ProxyError,
+    downloaded: bool,
+) -> Result<Checked, Refusal> {
     match e {
-        ProxyError::Upstream(304) => Checked::Current,
+        ProxyError::Refused => Err(Refusal::Upstream(UpstreamMiss::of(e))),
+        ProxyError::Upstream(304) => Ok(Checked::Current),
         ProxyError::Upstream(404 | 410) => {
             if downloaded {
                 remove_copy(state, key).await;
             }
-            Checked::Gone
+            Ok(Checked::Gone)
         }
-        _ => Checked::Stale,
+        _ => Ok(Checked::Stale),
     }
 }
 
@@ -2011,9 +2017,10 @@ async fn checked_head(
     {
         Ok(response) => relayed_head(state, key, path, &url, &response),
         Err(e) => match check_answer(state, key, &e, validators.is_some()).await {
-            Checked::Current => stored_head(state, key, meta).await,
-            Checked::Stale => stale(stored_head(state, key, meta).await),
-            Checked::Gone => StatusCode::NOT_FOUND.into_response(),
+            Ok(Checked::Current) => stored_head(state, key, meta).await,
+            Ok(Checked::Stale) => stale(stored_head(state, key, meta).await),
+            Ok(Checked::Gone) => StatusCode::NOT_FOUND.into_response(),
+            Err(refusal) => refusal.response(path),
         },
     }
 }
@@ -5599,6 +5606,29 @@ mod proxy_tests {
         resp.headers()
             .get("x-nora-stale")
             .is_some_and(|v| v == "true")
+    }
+
+    #[tokio::test]
+    async fn a_check_redirected_to_an_inside_address_is_502_for_each_waiting_read() {
+        let upstream = MockServer::start().await;
+        Mock::given(path("/tool.zip"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", "http://10.0.0.1/tool.zip")
+                    .set_delay(std::time::Duration::from_millis(300)),
+            )
+            .mount(&upstream)
+            .await;
+        let ctx = revalidated(&upstream.uri(), |cfg| cfg.server.proxy_coalesce = true);
+        stored_copy(&ctx, "tool.zip", b"old", Some("\"v1\"")).await;
+
+        let reads = [Method::GET, Method::GET, Method::GET, Method::HEAD]
+            .map(|m| send(&ctx.app, m, "/raw/up/tool.zip", ""));
+        for resp in futures::future::join_all(reads).await {
+            assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+            assert!(!is_stale(&resp));
+        }
+        assert!(ctx.state.storage.stat("raw/up/tool.zip").await.is_some());
     }
 
     #[tokio::test]
