@@ -336,10 +336,15 @@ pub trait StorageBackend: Send + Sync {
     /// annotations with this call. An absent object is [`Replaced::Changed`], and none is created.
     /// An object that is `data` with those annotations already is [`Replaced::Done`], whatever its
     /// version: the request may have reached the store before, and writers of the same object are
-    /// all `Done`. The local disk compares only the bytes: a change of only the annotations between
-    /// the read and the replace is not seen there, and the annotations read are written over it. Once `Done` is returned the
-    /// object is durable. After an error the caller cannot know whether the object was replaced,
-    /// and must read it again. A store without conditional writes refuses, and writes nothing.
+    /// all `Done`. Once `Done` is returned the object is durable. After an error the caller cannot
+    /// know whether the object was replaced, and must read it again. A store without conditional
+    /// writes refuses, and writes nothing.
+    ///
+    /// A change of only the annotations between the read and the replace is not seen on a store
+    /// whose version stands for the bytes, and the annotations read are written over it. These are
+    /// the local disk (the SHA-256 of the bytes) and AWS S3 (the `ETag` reflects the contents of an
+    /// object and not its metadata: for a put with no encryption or with SSE-S3 it is the MD5 of the
+    /// bytes). Google Cloud Storage sees it: each write of the object has a new generation.
     async fn put_if_match(
         &self,
         key: &str,
