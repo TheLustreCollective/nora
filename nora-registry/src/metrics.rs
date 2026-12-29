@@ -141,7 +141,7 @@ pub static PROXY_UPSTREAM_304_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| 
 pub static UPSTREAM_POLICY_BLOCKED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     register_int_counter_vec!(
         "nora_upstream_policy_blocked_total",
-        "Upstream 4xx responses bearing a policy/geo block signature, relayed as 404",
+        "Upstream 4xx responses bearing a policy/geo block signature",
         &["registry", "reason"]
     )
     .expect("failed to create UPSTREAM_POLICY_BLOCKED_TOTAL metric at startup")
