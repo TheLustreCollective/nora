@@ -3785,7 +3785,7 @@ mod inrelease_proxy_tests {
     async fn an_unkept_pin_the_upstream_fails_to_answer_is_a_metadata_miss() {
         let body = in_release(false, &[]);
         for (upstream, answered) in [
-            (500, StatusCode::NOT_FOUND),
+            (500, StatusCode::BAD_GATEWAY),
             (429, StatusCode::TOO_MANY_REQUESTS),
         ] {
             for file in [IN_RELEASE, &pinned(&body, IN_RELEASE)] {

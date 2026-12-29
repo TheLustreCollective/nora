@@ -1514,11 +1514,7 @@ async fn proxied_pinned_signature(
         }
         // A 429 comes as a status only with `rpm.upstream_429_retryable = false`, which asks for 404.
         Err(ProxyError::Upstream(404 | 429)) => Err(not_found()),
-        Err(e @ ProxyError::RateLimited { .. }) => Err(file.unfetched(e)),
-        Err(e) => {
-            tracing::debug!(repo = %repo, digest = %digest, error = ?e, "rpm: the upstream failed to answer a pinned signature");
-            Err(StatusCode::BAD_GATEWAY.into_response())
-        }
+        Err(e) => Err(file.unfetched(e)),
     }
 }
 
@@ -3473,12 +3469,12 @@ mod package_proxy_tests {
     }
 
     #[tokio::test]
-    async fn a_package_whose_upstream_breaks_off_is_not_found_and_leaves_no_temp_file() {
+    async fn a_package_whose_upstream_breaks_off_is_502_and_leaves_no_temp_file() {
         let up = breaking_upstream(BODY).await;
         let ctx = create_test_context_with_config(proxying(up, |_| {}));
 
         let resp = send(&ctx.app, Method::GET, URI, "").await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
         assert!(ctx.state.storage.stat(KEY).await.is_none());
         assert_eq!(temp_files(&ctx), 0);
 
@@ -4251,7 +4247,7 @@ mod repodata_proxy_tests {
     async fn an_unkept_pin_the_upstream_fails_to_answer_is_a_metadata_miss() {
         let body = index(&[]);
         for (upstream, answered) in [
-            (500, StatusCode::NOT_FOUND),
+            (500, StatusCode::BAD_GATEWAY),
             (429, StatusCode::TOO_MANY_REQUESTS),
         ] {
             for file in [REPOMD, &pinned(&body, REPOMD)] {
@@ -4460,7 +4456,7 @@ mod repodata_proxy_tests {
     }
 
     #[tokio::test]
-    async fn a_proxied_pinned_signature_behind_an_open_breaker_is_502_and_asks_nothing() {
+    async fn a_proxied_pinned_signature_behind_an_open_breaker_is_503_and_asks_nothing() {
         let up = answering(500, 1..).await;
         let (ctx, _) = context(&up, |cfg| {
             cfg.circuit_breaker.enabled = true;
@@ -4473,8 +4469,11 @@ mod repodata_proxy_tests {
         assert_eq!(get(&ctx, &file).await.0, StatusCode::BAD_GATEWAY);
 
         up.reset().await;
-        assert_eq!(get(&ctx, &file).await.0, StatusCode::BAD_GATEWAY);
-        assert_eq!(head(&ctx, &file).await.0, StatusCode::BAD_GATEWAY);
+        for method in [Method::GET, Method::HEAD] {
+            let resp = send(&ctx.app, method, &format!("/rpm/fedora/{file}"), "").await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(resp.headers().contains_key("retry-after"));
+        }
         assert!(up.received_requests().await.unwrap().is_empty());
         assert_eq!(kept_signature(&ctx, &body).await, None);
     }

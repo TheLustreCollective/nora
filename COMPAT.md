@@ -509,7 +509,7 @@ A name in `[rpm.proxies]` can be a pattern, for upstream repos whose names are n
 | Reconcile (`POST {repo}/-/reindex`) | Full | Heals out-of-band storage changes: drops orphan metadata, adopts added packages, rebuilds + re-signs repodata |
 | Package transactions (`{repo}/-/transactions/{id}`) | Full | Hosted repos only: many packages, published together with one index rebuild. See below |
 | Copy of a repo (`POST {repo}/-/copy`) | Full | Hosted repos only: all packages of another hosted rpm repo, copied on the server and published as one transaction. See below |
-| Upstream proxy | Full | Per-repo pull-through via `[rpm.proxies]`; digest quarantine via `[curation.rpm]`. A package is never held in memory to read or serve it: a missing one is downloaded whole to a temp file, stored, then streamed from storage with its pin checked, and parallel requests for it share one download. A package above `rpm.max_file_size` is 413 and not stored; a package the store refuses to write is served from the downloaded file. If the temp file cannot be created, the package is streamed from the upstream and not stored, and the stream breaks off at `rpm.max_file_size`; with digest quarantine on, that request is 500. An upstream `429` for a file NORA holds no copy of is answered `429` with `Retry-After`, and that upstream is not asked again until then; a stale metadata copy is still served. The window is each configured upstream's, so a rate limit on one repo's mirror does not answer for another repo; the circuit breaker stays one for the format. dnf (Fedora 41) makes its four attempts at once either way and names the status; NORA asks the upstream once for all of them (measured through NORA). `rpm.upstream_429_retryable = false` (`NORA_RPM_UPSTREAM_429_RETRYABLE`) answers `404`, as 1.4.14 did (#1325) |
+| Upstream proxy | Full | Per-repo pull-through via `[rpm.proxies]`; digest quarantine via `[curation.rpm]`. A package is never held in memory to read or serve it: a missing one is downloaded whole to a temp file, stored, then streamed from storage with its pin checked, and parallel requests for it share one download. A package above `rpm.max_file_size` is 413 and not stored; a package the store refuses to write is served from the downloaded file. If the temp file cannot be created, the package is streamed from the upstream and not stored, and the stream breaks off at `rpm.max_file_size`; with digest quarantine on, that request is 500. An upstream `429` for a file NORA holds no copy of is answered `429` with `Retry-After`, and that upstream is not asked again until then; a stale metadata copy is still served. The window is each configured upstream's, so a rate limit on one repo's mirror does not answer for another repo; the circuit breaker stays one for the format. dnf (Fedora 41) makes its four attempts at once either way and names the status; NORA asks the upstream once for all of them (measured through NORA). `rpm.upstream_429_retryable = false` (`NORA_RPM_UPSTREAM_429_RETRYABLE`) answers `404`, as 1.4.14 did (#1325). For an index file or a package NORA holds no copy of, live or below a pin, the answer is `404` only when the upstream answers `404` or another `4xx`; an open circuit breaker is `503` with `Retry-After`, and any other failure is `502`: a `5xx`, a timeout, a connection error, a body that breaks off |
 | Offline mirror | Full | `nora mirror rpm --repo <name> [--arch x86_64,noarch]` warms the full package set |
 | Removal of an empty repo | Full | Hosted repos only, off by default: a retention rule with `remove_empty = true`. See below |
 | Pinned repo state | Full | `/rpm/{repo}/@sha256:{digest}/` serves the repo as it was when NORA, or the NORA it proxies, served the `repomd.xml` with that sha256, for a proxied and a hosted repo. See below |
@@ -533,8 +533,8 @@ store with no upstream request. A client that pins a repo state:
   upstream and stored first, and one that the index lists with a `sha256` checksum is stored
   only with these bytes. A file already kept is not read here: its bytes are checked when the
   file itself is read.
-- `404`: NORA kept no `repomd.xml` with this sha256 and, for a proxied repo, got none from the
-  upstream (see below). For a hosted repo also: a file the index names is not stored.
+- `404`: NORA kept no `repomd.xml` with this sha256 and, for a proxied repo, the upstream has
+  none (see below). For a hosted repo also: a file the index names is not stored.
 - `500`: the kept copy does not match its sha256.
 - `502` (proxied repo): the upstream answered the pinned path with other bytes, which are not
   stored, or a file the index names could not be fetched or stored (an upstream `404` too), or
@@ -550,7 +550,8 @@ For a proxied repo of which NORA kept no copy, it asks the upstream at the same 
 and goes on as with a copy it kept itself. So a NORA in front of another NORA serves a state that
 only the other one holds. An upstream that is not a NORA answers `404` there, and so does NORA;
 one that answers `200` with an error page gives `502`. Any other upstream failure is answered as
-for a metadata file NORA holds no copy of.
+for each file NORA holds no copy of (see "Upstream proxy" above): `502`, or `503` with
+`Retry-After` for an open circuit breaker.
 
 For a proxied repo, a `repodata/` file that the pinned index lists with a `sha256` checksum is
 served with the listed bytes, never others, and with
@@ -579,9 +580,9 @@ the answer of that index (`404` or another failure), not the current file.
   it from the store after that. The answer is `404` when the upstream answers `404`, or `200` with
   a body that is no such signature: an upstream that is not a NORA has no such path. An upstream
   `429` is `429` with `Retry-After`, or `404` with `rpm.upstream_429_retryable = false`. Any other
-  failure is `502`: another `4xx` such as `401` or `403`, a `5xx`, a timeout, a connection error, an
-  open circuit breaker. Nothing is kept after a failure. NORA does not check the signature against a
-  key; the client does.
+  failure is `502`: another `4xx` such as `401` or `403`, a `5xx`, a timeout, a connection error. An
+  open circuit breaker is `503` with `Retry-After`. Nothing is kept after a failure. NORA does not
+  check the signature against a key; the client does.
 - A pin keeps the signature of its time. After a new signing key, `repodata/repomd.xml.key` is the
   new key, so a client needs the old public key for an old pin.
 
@@ -788,7 +789,7 @@ rules of `[rpm.proxies]` above.
 | Copy of a repo (`POST {repo}/-/copy`) | Full | Hosted repos only: all packages of another hosted deb repo, copied on the server and published as one transaction. A package keeps its `distribution` and `component`. The rules are those of [RPM](#rpm-yumdnf) |
 | by-hash | Full | A hosted repo says `Acquire-By-Hash: yes` and stores a `by-hash/SHA256/{sha256}` copy of each index file before the `Release` that lists it, so a client that has the `InRelease` from before a publish still gets the files it lists (see below). SHA256 only. Index files are served `Cache-Control: no-cache`. A proxied repo serves the upstream's by-hash files from the store (see below) |
 | Translations / Contents indexes | — | Not generated (proxied repos pass them through) |
-| Upstream proxy | Full | Per-repo pull-through via `[deb.proxies]`; digest quarantine via `[curation.deb]`. A package is never held in memory to read or serve it: a missing one is downloaded whole to a temp file, stored, then streamed from storage with its pin checked, and parallel requests for it share one download. A package above `deb.max_file_size` is 413 and not stored; a package the store refuses to write is served from the downloaded file. If the temp file cannot be created, the package is streamed from the upstream and not stored, and the stream breaks off at `deb.max_file_size`; with digest quarantine on, that request is 500. An upstream `429` for a file NORA holds no copy of is answered `429` with `Retry-After`, and that upstream is not asked again until then; a stale metadata copy is still served. The window is each configured upstream's, so a rate limit on one repo's mirror does not answer for another repo; the circuit breaker stays one for the format. apt (2.6, 2.8) retries the `429` three times, 1, 2 and 4 seconds apart, and fails at once on a `404` (measured through NORA). `deb.upstream_429_retryable = false` (`NORA_DEB_UPSTREAM_429_RETRYABLE`) answers `404`, as 1.4.14 did (#1325) |
+| Upstream proxy | Full | Per-repo pull-through via `[deb.proxies]`; digest quarantine via `[curation.deb]`. A package is never held in memory to read or serve it: a missing one is downloaded whole to a temp file, stored, then streamed from storage with its pin checked, and parallel requests for it share one download. A package above `deb.max_file_size` is 413 and not stored; a package the store refuses to write is served from the downloaded file. If the temp file cannot be created, the package is streamed from the upstream and not stored, and the stream breaks off at `deb.max_file_size`; with digest quarantine on, that request is 500. An upstream `429` for a file NORA holds no copy of is answered `429` with `Retry-After`, and that upstream is not asked again until then; a stale metadata copy is still served. The window is each configured upstream's, so a rate limit on one repo's mirror does not answer for another repo; the circuit breaker stays one for the format. apt (2.6, 2.8) retries the `429` three times, 1, 2 and 4 seconds apart, and fails at once on a `404` (measured through NORA). `deb.upstream_429_retryable = false` (`NORA_DEB_UPSTREAM_429_RETRYABLE`) answers `404`, as 1.4.14 did (#1325). For an index file or a package NORA holds no copy of, live or below a pin, the answer is `404` only when the upstream answers `404` or another `4xx`; an open circuit breaker is `503` with `Retry-After`, and any other failure is `502`: a `5xx`, a timeout, a connection error, a body that breaks off |
 | Offline mirror | Full | `nora mirror deb --repo <name> [--dist <dist>] [--component main] [--arch amd64]` warms the full package set |
 | Removal of an empty repo | Full | Hosted repos only, off by default: a retention rule with `remove_empty = true` and `registry = "deb"` removes the indexes, the signatures and the kept `InRelease` copies with their by-hash files. The rules are those of [RPM](#rpm-yumdnf); a repo in `[deb.proxies]` is never removed |
 | Pinned repo state | Full | `/deb/{repo}/@sha256:{digest}/` serves the repo as it was when NORA, or the NORA it proxies, served the `InRelease` with that sha256, for a proxied and a signed hosted repo. See below |
@@ -811,10 +812,10 @@ and whose stored bytes match. A client that pins a repo state:
 `GET /deb/{repo}/@sha256:{digest}/dists/{suite}/InRelease`:
 
 - `200`: the kept bytes, unchanged, with `Cache-Control: max-age=31536000, immutable`.
-- `404`: NORA kept no `InRelease` with this sha256 at this path and got none from the upstream.
+- `404`: NORA kept no `InRelease` with this sha256 at this path and the upstream has none.
 - `500`: the kept copy does not match its sha256.
-- `502`: the upstream answered the pinned path with other bytes, which are not stored, or the
-  copy could not be stored.
+- `502`: the upstream answered the pinned path with other bytes, which are not stored, or failed to
+  answer, or the copy could not be stored.
 
 For a proxied repo of which NORA kept no copy, it asks the upstream at the same pinned path
 (`{upstream}/@sha256:{digest}/dists/{suite}/InRelease`) and keeps an answer whose sha256 is
