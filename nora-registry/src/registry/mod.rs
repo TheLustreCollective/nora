@@ -1077,15 +1077,24 @@ pub(crate) async fn proxy_fetch_on_429(
     scope: impl Into<BreakerScope<'_>>,
     on_429: On429,
 ) -> Result<Vec<u8>, ProxyError> {
+    let on_4xx = On4xx::NotFound;
+    proxy_fetch_on_4xx(client, url, timeout, auth, cb, scope, (on_429, on_4xx)).await
+}
+
+/// [`proxy_fetch_on_429`] with what any other upstream 4xx is chosen by the caller too.
+async fn proxy_fetch_on_4xx(
+    client: &crate::upstream_client::UpstreamClient,
+    url: &str,
+    timeout: Duration,
+    auth: Option<UpstreamAuth<'_>>,
+    cb: &CircuitBreakerRegistry,
+    scope: impl Into<BreakerScope<'_>>,
+    (on_429, on_4xx): (On429, On4xx),
+) -> Result<Vec<u8>, ProxyError> {
     proxy_fetch_core_with(
         client,
         (&reqwest::Method::GET, url),
-        (
-            Timeouts::whole(timeout),
-            Retry::Once,
-            on_429,
-            On4xx::NotFound,
-        ),
+        (Timeouts::whole(timeout), Retry::Once, on_429, on_4xx),
         auth,
         None,
         (
@@ -1433,15 +1442,19 @@ impl RepoProxyFile<'_> {
     }
 
     async fn fetch(&self) -> Result<Bytes, ProxyError> {
+        self.fetch_on_4xx(On4xx::NotFound).await
+    }
+
+    async fn fetch_on_4xx(&self, on_4xx: On4xx) -> Result<Bytes, ProxyError> {
         let (scope, on_429) = self.scope();
-        proxy_fetch_on_429(
+        proxy_fetch_on_4xx(
             &self.state.http_client,
             &self.url,
             Duration::from_secs(self.timeout_secs),
             self.auth,
             &self.state.circuit_breaker,
             scope,
-            on_429,
+            (on_429, on_4xx),
         )
         .await
         .map(Bytes::from)

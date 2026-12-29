@@ -569,13 +569,19 @@ the answer of that index (`404` or another failure), not the current file.
 `repomd.xml`, for `repo_gpgcheck=1` with a pin, with `Cache-Control: max-age=31536000, immutable`.
 `HEAD` does the same work and answers without the body.
 
-- Hosted repo: each index rebuild writes the signature of the state it makes. NORA signs nothing at
-  a request. The answer is `404` with no signer, for a state that no client read, and for a state
-  that an older NORA built: the next publish, delete or reindex makes a state with a signature.
+- Hosted repo: each index rebuild with signing on writes the signature of the state it makes. NORA
+  signs nothing at a request, and serves a kept signature also after signing is turned off. The
+  answer is `404` for a state that was built with signing off, for a state that no client read, and
+  for a state that an older NORA built: the next publish, delete or reindex with signing on makes a
+  state with a signature.
 - Proxied repo: NORA asks the upstream at the same pinned path, only when it has the kept
   `repomd.xml`, so a client gets that index first. It keeps an armored detached signature and serves
-  it from the store after that. Any other answer is `404` and is not kept: an upstream that is not a
-  NORA has no such path. NORA does not check the signature against a key; the client does.
+  it from the store after that. The answer is `404` when the upstream answers `404`, or `200` with
+  a body that is no such signature: an upstream that is not a NORA has no such path. An upstream
+  `429` is `429` with `Retry-After`, or `404` with `rpm.upstream_429_retryable = false`. Any other
+  failure is `502`: another `4xx` such as `401` or `403`, a `5xx`, a timeout, a connection error, an
+  open circuit breaker. Nothing is kept after a failure. NORA does not check the signature against a
+  key; the client does.
 - A pin keeps the signature of its time. After a new signing key, `repodata/repomd.xml.key` is the
   new key, so a client needs the old public key for an old pin.
 

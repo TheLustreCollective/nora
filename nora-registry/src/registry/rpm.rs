@@ -25,7 +25,9 @@ use crate::registry::repo_pin::{self, listed_copy, Kept, KeptIndex, RepoPath, Sh
 use crate::registry::transaction::{
     self, HostedRegistry, PackageRecord, StagedPackage, TransactionId,
 };
-use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict, RepoProxyFile};
+use crate::registry::{
+    head_response, method_not_allowed, proxied_repo_conflict, On4xx, ProxyError, RepoProxyFile,
+};
 use crate::registry_type::RegistryType;
 use crate::signing::RepoSigner;
 use crate::storage::Storage;
@@ -1474,10 +1476,9 @@ async fn hosted_pinned_signature(
 ) -> Result<Bytes, Response> {
     let index = repo_pin::read_kept(&state.storage, "rpm", &Repomd(repo), digest).await?;
     let signature = kept_signature(state, repo, digest).await?;
-    match (&state.signer, index, signature) {
-        (Some(_), Some(_), Some(signature)) => Ok(signature),
-        _ => Err(StatusCode::NOT_FOUND.into_response()),
-    }
+    index
+        .and(signature)
+        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
 fn is_detached_signature(body: &[u8]) -> bool {
@@ -1504,16 +1505,19 @@ async fn proxied_pinned_signature(
         key: index.signature_key(digest),
         ..upstream_file(state, repo, entry, &path)
     };
-    match file.fetch().await {
+    match file.fetch_on_4xx(On4xx::Status).await {
         // An upstream that is no NORA can answer any path with 200 and a page.
         Ok(body) if is_detached_signature(&body) => file.store_fetched(body, None).await,
         Ok(_) => {
             tracing::debug!(repo = %repo, digest = %digest, "rpm: the upstream answered a pinned signature with no signature");
             Err(not_found())
         }
+        // A 429 comes as a status only with `rpm.upstream_429_retryable = false`, which asks for 404.
+        Err(ProxyError::Upstream(404 | 429)) => Err(not_found()),
+        Err(e @ ProxyError::RateLimited { .. }) => Err(file.unfetched(e)),
         Err(e) => {
-            tracing::debug!(repo = %repo, digest = %digest, error = ?e, "rpm: no pinned signature from the upstream");
-            Err(not_found())
+            tracing::debug!(repo = %repo, digest = %digest, error = ?e, "rpm: the upstream failed to answer a pinned signature");
+            Err(StatusCode::BAD_GATEWAY.into_response())
         }
     }
 }
@@ -4412,18 +4416,91 @@ mod repodata_proxy_tests {
     }
 
     #[tokio::test]
+    async fn only_a_404_of_the_upstream_is_a_404_of_a_proxied_pinned_signature() {
+        let body = index(&[]);
+        let file = pinned(&body, SIGNATURE);
+        for (code, retryable, answered) in [
+            (404, true, StatusCode::NOT_FOUND),
+            (429, true, StatusCode::TOO_MANY_REQUESTS),
+            (429, false, StatusCode::NOT_FOUND),
+            (401, true, StatusCode::BAD_GATEWAY),
+            (403, true, StatusCode::BAD_GATEWAY),
+            (410, true, StatusCode::BAD_GATEWAY),
+            (500, true, StatusCode::BAD_GATEWAY),
+        ] {
+            let up = answering(code, 1..).await;
+            let (ctx, _) = context(&up, |cfg| cfg.rpm.upstream_429_retryable = retryable);
+            keep(&ctx, &body).await;
+            assert_eq!(get(&ctx, &file).await.0, answered, "{code} {retryable}");
+            assert_eq!(head(&ctx, &file).await.0, answered, "{code} {retryable}");
+            assert_eq!(kept_signature(&ctx, &body).await, None, "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proxied_pinned_signature_of_an_upstream_that_does_not_answer_is_502() {
+        let body = index(&[]);
+        let file = pinned(&body, SIGNATURE);
+        let late = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(30)))
+            .mount(&late)
+            .await;
+        for url in [late.uri(), "http://127.0.0.1:1".to_string()] {
+            let (ctx, _) = context(&late, |cfg| {
+                cfg.rpm.proxy_timeout = 1;
+                let entry = RepoProxyEntry::Simple(url.clone());
+                cfg.rpm.proxies.insert("fedora".to_string(), entry);
+            });
+            keep(&ctx, &body).await;
+            assert_eq!(get(&ctx, &file).await.0, StatusCode::BAD_GATEWAY, "{url}");
+            assert_eq!(head(&ctx, &file).await.0, StatusCode::BAD_GATEWAY, "{url}");
+            assert_eq!(kept_signature(&ctx, &body).await, None, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proxied_pinned_signature_behind_an_open_breaker_is_502_and_asks_nothing() {
+        let up = answering(500, 1..).await;
+        let (ctx, _) = context(&up, |cfg| {
+            cfg.circuit_breaker.enabled = true;
+            cfg.circuit_breaker.failure_threshold = 1;
+            cfg.circuit_breaker.reset_timeout = 3600;
+        });
+        let body = index(&[]);
+        let file = pinned(&body, SIGNATURE);
+        keep(&ctx, &body).await;
+        assert_eq!(get(&ctx, &file).await.0, StatusCode::BAD_GATEWAY);
+
+        up.reset().await;
+        assert_eq!(get(&ctx, &file).await.0, StatusCode::BAD_GATEWAY);
+        assert_eq!(head(&ctx, &file).await.0, StatusCode::BAD_GATEWAY);
+        assert!(up.received_requests().await.unwrap().is_empty());
+        assert_eq!(kept_signature(&ctx, &body).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_proxied_pinned_signature_is_served_when_the_upstream_is_back() {
+        let up = answering(403, 1).await;
+        let (ctx, _) = context(&up, |_| {});
+        let body = index(&[]);
+        let file = pinned(&body, SIGNATURE);
+        keep(&ctx, &body).await;
+        assert_eq!(get(&ctx, &file).await.0, StatusCode::BAD_GATEWAY);
+
+        up.verify().await;
+        up.reset().await;
+        let signer = ctx.state.signer.as_ref().unwrap();
+        let signature = signer.sign_detached(&body).unwrap().into_bytes();
+        serving(&up, &file, &signature, 1).await;
+        assert_eq!(get(&ctx, &file).await, (StatusCode::OK, signature.clone()));
+        assert_eq!(kept_signature(&ctx, &body).await, Some(signature));
+    }
+
+    #[tokio::test]
     async fn a_proxied_pin_whose_upstream_answers_no_signature_is_404_and_keeps_nothing() {
         let body = index(&[]);
         let file = pinned(&body, SIGNATURE);
-        for code in [404, 401, 429, 500] {
-            let up = answering(code, 1..).await;
-            let (ctx, _) = context(&up, |_| {});
-            keep(&ctx, &body).await;
-            assert_eq!(get(&ctx, &file).await.0, StatusCode::NOT_FOUND, "{code}");
-            assert_eq!(head(&ctx, &file).await.0, StatusCode::NOT_FOUND, "{code}");
-            assert_eq!(kept_signature(&ctx, &body).await, None, "{code}");
-        }
-
         let up = MockServer::start().await;
         let (ctx, _) = context(&up, |_| {});
         keep(&ctx, &body).await;
@@ -5159,7 +5236,7 @@ mod repodata_proxy_tests {
     }
 
     #[tokio::test]
-    async fn a_hosted_pin_has_no_signature_with_no_signer() {
+    async fn with_no_signer_a_hosted_pin_serves_a_kept_signature_and_makes_none() {
         let (ctx, _) = context(&asking_nothing().await, |cfg| cfg.signing.enabled = false);
         upload(&ctx, "a").await;
         let (index, pin) = live(&ctx).await;
@@ -5169,7 +5246,11 @@ mod repodata_proxy_tests {
         assert!(ctx.state.storage.stat(&key).await.is_none());
 
         ctx.state.storage.put(&key, b"signed before").await.unwrap();
-        assert_404(&ctx, &file).await;
+        let resp = send(&ctx.app, Method::GET, &file, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"signed before");
+        let resp = send(&ctx.app, Method::HEAD, &file, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]
