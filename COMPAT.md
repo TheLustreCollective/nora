@@ -273,14 +273,15 @@ second `GET` is the same file from storage.
   of a file: the first request and its retry, the body, and each continued part with the pauses
   before it. A download that passes it is not continued: it fails its response and stores nothing,
   and the next request starts at the first byte. A large file from a slow upstream needs a larger
-  value. It bounds a `HEAD` to the upstream with its retry in the same way.
-- `raw.proxy_idle_timeout` (seconds, default 30, `NORA_RAW_PROXY_IDLE_TIMEOUT`) bounds the time
-  between two parts of a body. An upstream that keeps the connection open and sends no byte for
-  that long is cut, and the download goes on or fails as one that breaks off (next point). An
-  upstream that is slow but sends some bytes in each such time is not cut. The wait for the headers
-  of an answer does not count. `0` and a value above `raw.proxy_timeout` are refused at startup, so
-  a `raw.proxy_timeout` below 30 needs this key too. With 120 or more, a silent download is cut but
-  not continued: the 120 s of the next point have passed.
+  value. It bounds a `HEAD` to the upstream with its retry in the same way. `0` is refused at
+  startup.
+- `raw.proxy_idle_timeout` (seconds, default 30 or `raw.proxy_timeout`, whichever is smaller,
+  `NORA_RAW_PROXY_IDLE_TIMEOUT`) bounds the time between two parts of a body. An upstream that
+  keeps the connection open and sends no byte for that long is cut, and the download goes on or
+  fails as one that breaks off (next point). An upstream that is slow but sends some bytes in each
+  such time is not cut. The wait for the headers of an answer does not count. `0` and a value above
+  `raw.proxy_timeout` are refused at startup. With 120 or more, a silent download is cut but not
+  continued: the 120 s of the next point have passed.
 - A download that breaks off mid-body goes on from its last byte when the first answer had a strong
   `ETag` and a declared length: NORA asks for `Range: bytes=N-` after 1 s, 2 s, 4 s, up to 30 s, and
   takes only a `206` with the same `ETag` and length. A network error, a timeout, 5xx, 429 or an open

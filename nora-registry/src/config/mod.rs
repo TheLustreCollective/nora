@@ -360,23 +360,23 @@ pub(crate) use nora_registry::upstream_rewrite::url_path_component;
 /// If `val` parses successfully, `*target` is updated. If parsing fails,
 /// a `warn!` is emitted with the variable name and invalid value, and
 /// `*target` is left unchanged (keeps the TOML/default value).
-pub(crate) fn parse_env_warn<T: std::str::FromStr + std::fmt::Display>(
-    name: &str,
-    val: &str,
-    target: &mut T,
-) {
-    match val.parse::<T>() {
-        Ok(parsed) => {
-            *target = parsed;
-        }
-        Err(_) => {
-            tracing::warn!(
-                var = name,
-                value = val,
-                "env override ignored: failed to parse value"
-            );
-        }
+pub(crate) fn parse_env_warn<T: std::str::FromStr>(name: &str, val: &str, target: &mut T) {
+    if let Some(parsed) = parse_env(name, val) {
+        *target = parsed;
     }
+}
+
+/// The value of an env override, or `None` with a warning when it does not parse.
+pub(crate) fn parse_env<T: std::str::FromStr>(name: &str, val: &str) -> Option<T> {
+    let parsed = val.parse().ok();
+    if parsed.is_none() {
+        tracing::warn!(
+            var = name,
+            value = val,
+            "env override ignored: failed to parse value"
+        );
+    }
+    parsed
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1262,18 +1262,19 @@ impl Config {
                     .to_string(),
             );
         }
-        if self.raw.proxy_idle_timeout == 0 {
-            errors.push(
+        match (self.raw.proxy_timeout, self.raw.proxy_idle_timeout) {
+            (0, _) => errors.push(
+                "raw.proxy_timeout must not be 0: each download would end at once".to_string(),
+            ),
+            (_, Some(0)) => errors.push(
                 "raw.proxy_idle_timeout must not be 0: each download would be cut at once"
                     .to_string(),
-            );
-        }
-        if self.raw.proxy_idle_timeout > self.raw.proxy_timeout {
-            errors.push(format!(
-                "raw.proxy_idle_timeout ({} s, default 30) must not be above raw.proxy_timeout \
-                 ({} s): the whole download would end first",
-                self.raw.proxy_idle_timeout, self.raw.proxy_timeout
-            ));
+            ),
+            (whole, Some(idle)) if idle > whole => errors.push(format!(
+                "raw.proxy_idle_timeout ({idle} s) must not be above raw.proxy_timeout \
+                 ({whole} s): the whole download would end first"
+            )),
+            _ => {}
         }
 
         let keep_alive = self.server.keep_alive_timeout;
@@ -2776,23 +2777,59 @@ proxies = [
     }
 
     #[test]
-    fn raw_proxy_idle_timeout_default_env_and_bounds() {
+    fn raw_proxy_idle_timeout_env_and_bounds() {
         let _lock = env_lock();
-        assert_eq!(Config::default().raw.proxy_idle_timeout, 30);
         let mut config = Config::default();
         std::env::set_var("NORA_RAW_PROXY_IDLE_TIMEOUT", "7");
         let applied = config.apply_env_overrides();
         std::env::remove_var("NORA_RAW_PROXY_IDLE_TIMEOUT");
         applied.unwrap();
-        assert_eq!(config.raw.proxy_idle_timeout, 7);
+        assert_eq!(config.raw.proxy_idle_timeout, Some(7));
         for (idle, refused) in [(0, true), (1, false), (120, false), (121, true)] {
-            config.raw.proxy_idle_timeout = idle;
+            config.raw.proxy_idle_timeout = Some(idle);
             let (_, errors) = config.validate();
             assert_eq!(
                 errors.iter().any(|e| e.contains("raw.proxy_idle_timeout")),
                 refused,
                 "{idle}: {errors:?}"
             );
+        }
+    }
+
+    #[test]
+    fn with_no_idle_key_the_raw_idle_limit_is_not_above_the_whole_limit() {
+        let _lock = env_lock();
+        for (keys, limit) in [
+            ("", 30),
+            ("proxy_timeout = 10", 10),
+            ("proxy_timeout = 600", 30),
+            ("proxy_timeout = 600\nproxy_idle_timeout = 40", 40),
+        ] {
+            let config: Config = toml::from_str(&format!("[raw]\n{keys}")).unwrap();
+            assert_eq!(config.raw.proxy_idle_limit().as_secs(), limit, "{keys}");
+            let (_, errors) = config.validate();
+            assert!(errors.is_empty(), "{keys}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn a_raw_limit_that_cannot_work_is_refused_with_one_error_that_names_its_key() {
+        let _lock = env_lock();
+        for (keys, named) in [
+            (
+                "proxy_timeout = 10\nproxy_idle_timeout = 40",
+                "raw.proxy_idle_timeout (40 s)",
+            ),
+            ("proxy_timeout = 0", "raw.proxy_timeout must not be 0"),
+            (
+                "proxy_timeout = 0\nproxy_idle_timeout = 5",
+                "raw.proxy_timeout must not be 0",
+            ),
+        ] {
+            let config: Config = toml::from_str(&format!("[raw]\n{keys}")).unwrap();
+            let (_, errors) = config.validate();
+            assert_eq!(errors.len(), 1, "{keys}: {errors:?}");
+            assert!(errors[0].starts_with(named), "{keys}: {errors:?}");
         }
     }
 

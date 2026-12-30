@@ -617,7 +617,7 @@ fn fill_deadline(raw: &RawConfig) -> Instant {
 fn body_limits(raw: &RawConfig) -> BodyLimits {
     BodyLimits {
         size: raw.max_file_size,
-        idle: Some(Duration::from_secs(raw.proxy_idle_timeout)),
+        idle: Some(raw.proxy_idle_limit()),
     }
 }
 
@@ -4912,7 +4912,7 @@ mod proxy_tests {
         let ctx = proxied(&upstream, |cfg| {
             cfg.server.proxy_coalesce = true;
             cfg.raw.proxy_timeout = 60;
-            cfg.raw.proxy_idle_timeout = 1;
+            cfg.raw.proxy_idle_timeout = Some(1);
         });
 
         let first = send(&ctx.app, Method::GET, "/raw/up/cold.bin", "").await;
@@ -5516,7 +5516,7 @@ mod proxy_tests {
         let upstream = serve_upstream(Router::new().route("/{*rest}", silent)).await;
         let ctx = proxied(&upstream, |cfg| {
             cfg.raw.proxy_timeout = 600;
-            cfg.raw.proxy_idle_timeout = 1;
+            cfg.raw.proxy_idle_timeout = Some(1);
         });
         let pin = hex::encode(sha2::Sha256::digest(b"0123456789"));
         ctx.state

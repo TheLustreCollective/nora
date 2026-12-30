@@ -281,7 +281,7 @@ fn build_context_full(
             cache_control: "no-cache".to_string(),
             proxies: Default::default(),
             proxy_timeout: 5,
-            proxy_idle_timeout: 5,
+            proxy_idle_timeout: Some(5),
             revalidate_timeout: 5,
         },
         gems: GemsConfig::default(),

@@ -5,6 +5,7 @@ use super::RepoProxyEntry;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RawConfig {
@@ -22,9 +23,9 @@ pub struct RawConfig {
     #[serde(default = "default_raw_proxy_timeout")]
     pub proxy_timeout: u64,
     /// Seconds an upstream download may go without a byte of its body before it is cut and
-    /// continued from its last byte.
-    #[serde(default = "default_raw_proxy_idle_timeout")]
-    pub proxy_idle_timeout: u64,
+    /// continued from its last byte. [`Self::proxy_idle_limit`] is the limit in effect.
+    #[serde(default)]
+    pub proxy_idle_timeout: Option<u64>,
     /// Seconds a check of a stored file waits for the upstream headers (`proxy_timeout`, if
     /// lower) before the stored copy is served stale. A changed file's body keeps
     /// `proxy_timeout`.
@@ -48,10 +49,6 @@ fn default_raw_proxy_timeout() -> u64 {
     120
 }
 
-fn default_raw_proxy_idle_timeout() -> u64 {
-    30
-}
-
 fn default_raw_revalidate_timeout() -> u64 {
     5
 }
@@ -64,13 +61,21 @@ impl Default for RawConfig {
             cache_control: default_raw_cache_control(),
             proxies: BTreeMap::new(),
             proxy_timeout: default_raw_proxy_timeout(),
-            proxy_idle_timeout: default_raw_proxy_idle_timeout(),
+            proxy_idle_timeout: None,
             revalidate_timeout: default_raw_revalidate_timeout(),
         }
     }
 }
 
 impl RawConfig {
+    /// `proxy_idle_timeout`, or with no such key the smaller of 30 s and `proxy_timeout`.
+    pub fn proxy_idle_limit(&self) -> Duration {
+        Duration::from_secs(
+            self.proxy_idle_timeout
+                .unwrap_or_else(|| self.proxy_timeout.min(30)),
+        )
+    }
+
     pub(in crate::config) fn apply_env_overrides(&mut self) {
         if let Ok(val) = env::var("NORA_RAW_ENABLED") {
             self.enabled = val.to_lowercase() == "true" || val == "1";
@@ -88,11 +93,8 @@ impl RawConfig {
             super::super::parse_env_warn("NORA_RAW_PROXY_TIMEOUT", &val, &mut self.proxy_timeout);
         }
         if let Ok(val) = env::var("NORA_RAW_PROXY_IDLE_TIMEOUT") {
-            super::super::parse_env_warn(
-                "NORA_RAW_PROXY_IDLE_TIMEOUT",
-                &val,
-                &mut self.proxy_idle_timeout,
-            );
+            self.proxy_idle_timeout = super::super::parse_env("NORA_RAW_PROXY_IDLE_TIMEOUT", &val)
+                .or(self.proxy_idle_timeout);
         }
         if let Ok(val) = env::var("NORA_RAW_REVALIDATE_TIMEOUT") {
             super::super::parse_env_warn(
