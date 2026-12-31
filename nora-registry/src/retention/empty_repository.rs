@@ -661,14 +661,15 @@ mod tests {
         for layout in LAYOUTS {
             let (storage, outage) = outage_storage();
             let ctx = create_test_context_with_storage(storage);
-            layout.emptied(&ctx, REPO).await;
-            let keys = layout.keys(&ctx, REPO).await;
-            assert!(keys.len() > 1, "{layout:?} {keys:?}");
 
-            for refused in keys {
+            for position in 0.. {
                 layout.emptied(&ctx, REPO).await;
-                let before = layout.keys(&ctx, REPO).await.len();
-                outage.fail_delete_of(&refused);
+                let before = layout.keys(&ctx, REPO).await;
+                let Some(refused) = before.get(position) else {
+                    assert!(position > 1, "{layout:?} {before:?}");
+                    break;
+                };
+                outage.fail_delete_of(refused);
                 let rules = [layout.rule(None)];
 
                 let result = retain(&ctx, hosted(&rules, false)).await;
@@ -686,8 +687,8 @@ mod tests {
                 };
                 assert_eq!(failed, [(layout.registry(), step)], "{layout:?}");
                 let left = layout.keys(&ctx, REPO).await;
-                assert!(left.contains(&refused), "{layout:?} {refused}");
-                assert_eq!(result.deleted_keys, before - left.len(), "{layout:?}");
+                assert!(left.contains(refused), "{layout:?} {refused}");
+                assert_eq!(result.deleted_keys, before.len() - left.len(), "{layout:?}");
 
                 outage.end();
                 let next = retain(&ctx, hosted(&rules, false)).await;

@@ -3558,11 +3558,11 @@ mod format_retention_tests {
             (RegistryType::PyPI, 4),
             (RegistryType::Npm, 7),
         ] {
-            let (ctx, _) = two_versions_of(registry).await;
-            let keys = run(&ctx, registry, true).await.plans[0].1[0].keys.clone();
-            assert_eq!(keys.len(), count, "{keys:?}");
-            for refused in &keys {
+            for position in 0..count {
                 let (ctx, outage) = two_versions_of(registry).await;
+                let keys = run(&ctx, registry, true).await.plans[0].1[0].keys.clone();
+                assert_eq!(keys.len(), count, "{keys:?}");
+                let refused = &keys[position];
                 outage.fail_delete_of(refused);
                 let first = run(&ctx, registry, false).await;
                 assert!(
