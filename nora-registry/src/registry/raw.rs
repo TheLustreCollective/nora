@@ -160,14 +160,6 @@ fn upstream_url(base: &str, rest: &str) -> Option<reqwest::Url> {
     Some(url)
 }
 
-fn in_internal_namespace(state: &AppState, path: &str) -> bool {
-    crate::curation::is_internal_namespace(
-        &state.curation().curation_engine,
-        crate::curation::RegistryType::Raw,
-        path,
-    )
-}
-
 /// The refusal of an upstream file that declares a length above `limit`.
 fn upstream_too_large(url: &reqwest::Url, limit: u64) -> Refusal {
     tracing::warn!(registry = "raw", url = %url, limit, "upstream file exceeds raw.max_file_size, not stored");
@@ -1970,11 +1962,12 @@ async fn check_exists(
     // refusal - axum drops the body of a HEAD response and keeps its headers - and says nothing
     // about the file's size, pin or mtime. The file is described by the one `stat` the decision
     // read, or by one `stat` now when it read none.
-    let meta = match raw_gate(&state, &headers, &path, &key).await {
+    let snapshot = match raw_gate(&state, &headers, &path, &key).await {
         Err(refusal) => return refusal,
-        Ok(snapshot) => snapshot.meta(&state, &key).await,
+        Ok(snapshot) => snapshot,
     };
-    let upstream = proxied(&state, &path).filter(|_| !in_internal_namespace(&state, &path));
+    let upstream = proxied(&state, &path).filter(|_| !matches!(snapshot, RawSnapshot::Internal));
+    let meta = snapshot.meta(&state, &key).await;
     match (meta, upstream) {
         (Some(meta), Some(upstream)) if upstream.0.revalidate() => {
             checked_head(&state, &key, &path, upstream, meta).await
