@@ -213,6 +213,8 @@ impl Pull {
 
 /// What [`raw_gate`] learned about the stored file while deciding.
 enum RawSnapshot {
+    /// The file is in an internal namespace: storage was not asked, and no upstream may be.
+    Internal,
     /// The decision needed no release date: storage was not asked.
     NotRead,
     /// The decision read the file's date, and `stat` found nothing — absent, or the call failed.
@@ -225,7 +227,7 @@ enum RawSnapshot {
 impl RawSnapshot {
     async fn meta(self, state: &AppState, key: &str) -> Option<crate::storage::FileMeta> {
         match self {
-            RawSnapshot::NotRead => state.storage.stat(key).await,
+            RawSnapshot::Internal | RawSnapshot::NotRead => state.storage.stat(key).await,
             RawSnapshot::Missing => None,
             RawSnapshot::Meta(meta) => Some(meta),
         }
@@ -253,7 +255,7 @@ async fn raw_gate(
     let rc = state.curation_snapshot();
     let engine = &rc.curation_engine;
     if crate::curation::is_internal_namespace(engine, RegistryType::Raw, path) {
-        return Ok(RawSnapshot::NotRead);
+        return Ok(RawSnapshot::Internal);
     }
     let needs_date = crate::curation::download_needs_release_date(
         engine,
@@ -273,7 +275,7 @@ async fn raw_gate(
     };
     let publish_date = match &snapshot {
         RawSnapshot::Meta(meta) => Some(crate::curation::publish_date_of(meta)),
-        RawSnapshot::NotRead | RawSnapshot::Missing => None,
+        RawSnapshot::Internal | RawSnapshot::NotRead | RawSnapshot::Missing => None,
     };
     match crate::curation::check_download(
         engine,
@@ -306,19 +308,18 @@ async fn download(
     // Curation check — the same decision as HEAD (#1368), in `raw_gate`. #733: an
     // internal-namespace file is operator-owned — curation is skipped and the local copy served;
     // the upstream of a proxied prefix is never asked for one, so a missing one 404s.
-    let internal = in_internal_namespace(&state, &path);
     let upstream = proxied(&state, &path);
     let snapshot = match raw_gate(&state, &headers, &path, &key).await {
         Err(refusal) => return refusal,
         // A hosted file decided without its date because none could be read: not opened now
         // (#1368). Under a proxied prefix the file is fetched below, as a first download is.
-        Ok(RawSnapshot::Missing) if upstream.is_none() || internal => {
+        Ok(RawSnapshot::Missing) if upstream.is_none() => {
             return StatusCode::NOT_FOUND.into_response()
         }
         Ok(snapshot) => snapshot,
     };
 
-    if let Some(upstream) = upstream.filter(|_| !internal) {
+    if let Some(upstream) = upstream.filter(|_| !matches!(snapshot, RawSnapshot::Internal)) {
         let stored = snapshot.meta(&state, &key).await.is_some();
         if !stored || upstream.0.revalidate() {
             return Box::pin(pull_through(
@@ -1822,7 +1823,7 @@ async fn copy(
         Ok(RawSnapshot::Missing) => {
             return (StatusCode::NOT_FOUND, "source not found").into_response()
         }
-        Ok(RawSnapshot::NotRead | RawSnapshot::Meta(_)) => {}
+        Ok(RawSnapshot::Internal | RawSnapshot::NotRead | RawSnapshot::Meta(_)) => {}
     }
 
     let lock = state.publish_lock(key);
