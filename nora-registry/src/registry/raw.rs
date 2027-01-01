@@ -2083,8 +2083,10 @@ fn relayed_head(
     for (name, value) in upstream_annotations(url, response.headers()).response_headers() {
         builder = builder.header(name, value);
     }
+    // A body of no known size: for an empty one the router would declare a length of 0.
+    let body = nora_registry::verified::open_world_stream_body(futures::stream::empty());
     builder
-        .body(Body::empty())
+        .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
@@ -6457,6 +6459,16 @@ mod proxy_tests {
 
         assert!(ctx.state.storage.stat("raw/up/tool.zip").await.is_none());
         assert_eq!(temp_files(&ctx), 0);
+    }
+
+    #[tokio::test]
+    async fn a_head_of_a_file_whose_upstream_declares_no_length_names_none() {
+        let upstream = chunked_upstream(b"0123456789").await;
+        let ctx = proxied(&upstream, |_| {});
+
+        let resp = send(&ctx.app, Method::HEAD, "/raw/up/tool.zip", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("content-length").is_none());
     }
 
     #[tokio::test]
